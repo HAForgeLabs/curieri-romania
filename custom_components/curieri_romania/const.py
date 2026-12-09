@@ -7,7 +7,7 @@ from typing import Final
 
 DOMAIN: Final = "curieri_romania"
 NAME: Final = "Curieri Romania"
-VERSION: Final = "1.0.15"
+VERSION: Final = "1.0.16"
 
 PLATFORMS: Final = ["sensor", "button", "text"]
 

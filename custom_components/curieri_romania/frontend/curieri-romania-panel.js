@@ -1,4 +1,4 @@
-const PANEL_VERSION = "1.0.15";
+const PANEL_VERSION = "1.0.16";
 const PANEL_ELEMENT_NAME = `curieri-romania-panel-${PANEL_VERSION.replaceAll(".", "-")}`;
 
 class CurieriRomaniaPanel extends HTMLElement {
@@ -817,7 +817,7 @@ class CurieriRomaniaPanel extends HTMLElement {
               <p>Monitorizare colete si statusuri curieri direct in Home Assistant.</p>
             </div>
             ${exitSettings.enabled ? `<button type="button" class="cr-exit-button" data-action="panel-exit" title="${this._escape(this._resolveExitUrl(exitSettings))}"><ha-icon icon="mdi:exit-to-app"></ha-icon><span>${this._escape(exitSettings.label || "Iesire")}</span></button>` : ""}
-            <a class="cr-hero-badge" href="https://haforgelabs.ro" target="_blank" rel="noopener noreferrer" title="Deschide HAForge Labs"><img src="/curieri_romania_static/assets/haforge-logo.png?v=${PANEL_VERSION}" alt="HAForge Labs"><span>HAForge Labs</span><small>v${PANEL_VERSION} · BETA</small></a>
+            <a class="cr-hero-badge" href="https://haforgelabs.ro" target="_blank" rel="noopener noreferrer" title="Deschide HAForge Labs"><img src="/curieri_romania_static/assets/haforge-logo.png?v=${PANEL_VERSION}" alt="HAForge Labs"><span>HAForge Labs</span><small>v${PANEL_VERSION}</small></a>
           </div>
           <aside class="cr-hero-side">
             ${this._sideMetric("Licenta", this._licenseShortStatus(license.status), this._licenseClass(license.status))}
