@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .performance import timed, timed_http
+
 import hashlib
 import logging
 import uuid
@@ -267,6 +269,7 @@ def _date_licenta_din_storage_sunt_pentru_contextul_curent(
     return _stored_license_matches_context(date_licenta_globala, cheie_licenta, utilizator)
 
 
+@timed("license.validate")
 async def async_validate_license(
     hass: HomeAssistant,
     license_key: str,
@@ -289,7 +292,7 @@ async def async_validate_license(
     }
 
     try:
-        async with session.post(URL_API_LICENTA, json=payload, timeout=20) as response:
+        async with timed_http("license.http.validate", session.post(URL_API_LICENTA, json=payload, timeout=20)) as response:
             try:
                 data = await response.json(content_type=None)
             except Exception:  # noqa: BLE001 - raspunsul poate fi text simplu

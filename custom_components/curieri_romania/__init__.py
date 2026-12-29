@@ -34,6 +34,7 @@ from .const import (
     SIGNAL_LICENSE_UPDATED,
     SIGNAL_NOTIFICATION_SETTINGS_UPDATED,
 )
+from .performance import run_timed, stage
 from .coordinator import CurieriRomaniaCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -155,27 +156,48 @@ class CurieriRomaniaExternalStepDoneView(HomeAssistantView):
         )
 
 
+@run_timed("setup.total")
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Configureaza integrarea dintr-un config entry."""
 
-    await _async_register_dashboard_panel(hass)
+    with stage("setup.panel"):
+        await _async_register_dashboard_panel(hass)
 
     domain_data = hass.data.setdefault(DOMAIN, {})
+    coordinator = None
     if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_ADMIN:
         # Intrarea administrativa expune doar entitati/setari globale si nu are
         # nevoie de polling catre curieri. Evitam astfel un coordinator gol.
         domain_data[entry.entry_id] = None
     else:
         coordinator = CurieriRomaniaCoordinator(hass, entry)
-        await coordinator.async_config_entry_first_refresh()
+        with stage("setup.first_refresh"):
+            await coordinator.async_config_entry_first_refresh()
         domain_data[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    with stage("setup.platforms"):
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _async_register_license_services(hass, entry)
     _async_register_notification_services(hass)
     dispatcher_send(hass, SIGNAL_NOTIFICATION_SETTINGS_UPDATED)
     task = hass.async_create_task(_async_revalidate_license_non_blocking(hass, entry))
     entry.async_on_unload(task.cancel)
+    if coordinator is not None and coordinator.defer_initial_refresh:
+        # Task legat de ciclul de viata al contului, dar neinclus in bootstrap.
+        entry.async_create_background_task(
+            hass, coordinator.async_request_refresh(),
+            "curieri_romania_initial_refresh", eager_start=False,
+        )
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Sterge snapshotul privat atunci cand contul este eliminat."""
+    from .providers.cargus_cache import async_remove_cargus_cache
+
+    try:
+        await async_remove_cargus_cache(hass, entry.entry_id)
+    except Exception as err:
+        _LOGGER.warning("Cache Cargus nu a putut fi sters (%s).", type(err).__name__)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -398,6 +420,7 @@ def _async_register_notification_services(hass: HomeAssistant) -> None:
             hass.services.async_register(DOMAIN, service_name, handler, schema=schema)
 
 
+@run_timed("license.background")
 async def _async_revalidate_license_non_blocking(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Revalideaza licenta dupa pornire fara sa blocheze integrarea."""
 
