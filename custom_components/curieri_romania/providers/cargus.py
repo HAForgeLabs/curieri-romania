@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from ..performance import timed, timed_http, timed_sync
+
 import asyncio
 import base64
 from datetime import datetime
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -14,7 +17,7 @@ import uuid
 from zoneinfo import ZoneInfo
 from typing import Any
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientTimeout
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -33,6 +36,7 @@ from ..const import (
 from ..models import Parcel, ParcelDirection, ParcelEvent
 from ..status import NormalizedStatus, normalize_cargus_status
 from .base import CourierProvider, CourierProviderAuthError, CourierProviderError
+from .cargus_cache import CargusParcelCache
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +63,10 @@ CARGUS_TOKEN_REFRESH_MARGIN = 300
 CARGUS_REFRESH_TOKEN_MARGIN = 900
 CARGUS_REFRESH_TOKEN_FALLBACK_LIFETIME = 480
 CARGUS_PARCEL_CACHE_SECONDS = 1800
+CARGUS_REQUEST_TIMEOUT = 10
+CARGUS_DATA_BUDGET = 35
+CARGUS_DETAIL_FAILURE_LIMIT = 2
+CARGUS_DETAIL_RETRY_SECONDS = 3600
 
 
 class CargusProvider(CourierProvider):
@@ -77,82 +85,144 @@ class CargusProvider(CourierProvider):
         self._cached_parcels: list[Parcel] | None = None
         self._cached_parcels_at: float | None = None
         self.debug_info: dict[str, Any] = {}
+        self._disk_cache = CargusParcelCache(
+            hass, entry.entry_id, _normalize_phone(str(entry.data.get(CONF_CARGUS_PHONE, "")))
+        )
+        self._cache_loaded = False
+        self._has_live_snapshot = False
+        self._retry_at = 0.0
+        self._failure_count = 0
+        self._detail_retry_at: dict[str, float] = {}
+        self._partial_display: list[Parcel] | None = None
+        self.notifications_ready = False
+        self.last_error: str | None = None
 
+    async def async_load_cached_parcels(self) -> list[Parcel]:
+        """Doar I/O local pentru prima configurare; fara autentificare/API."""
+        if not self._cache_loaded:
+            self._cached_parcels, self._cached_parcels_at = await self._disk_cache.async_load()
+            self._cache_loaded = True
+        self.debug_info["parcel_source"] = "persistent_cache" if self._cached_parcels is not None else "awaiting_first_refresh"
+        self.debug_info["parcel_cache_age_seconds"] = (
+            round(time.time() - self._cached_parcels_at) if self._cached_parcels_at is not None else None
+        )
+        return list(self._cached_parcels or [])
+
+    def _failed_update(self, message: str, partial: list[Parcel] | None = None) -> list[Parcel]:
+        self.notifications_ready = False
+        self.last_error = message
+        self._failure_count = min(6, self._failure_count + 1)
+        delay = min(1800, 60 * 2 ** (self._failure_count - 1))
+        self._retry_at = time.monotonic() + delay
+        merged = {p.unique_key: p for p in (self._partial_display or self._cached_parcels or [])}
+        for parcel in partial or []:
+            merged[parcel.unique_key] = parcel
+        # Partialele nu sunt salvate pe disc si nu inlocuiesc snapshotul confirmat.
+        self._partial_display = list(merged.values())
+        self.debug_info.update({
+            "parcel_source": "partial_cache" if partial else "stale_cache",
+            "retry_in_seconds": delay,
+            "unique_parcels": len(merged),
+        })
+        return list(merged.values())
+
+    @timed("cargus.total", count_items=True)
     async def async_get_parcels(self) -> list[Parcel]:
         """Returneaza coletele Cargus din MyCargus."""
 
+        await self.async_load_cached_parcels()
+        self.notifications_ready = False
         phone = _normalize_phone(str(self.entry.data.get(CONF_CARGUS_PHONE, "")).strip())
-        token = await self._async_get_access_token()
+        # Mentenanta autentificarii ramane la intervalul existent de 4 minute.
+        try:
+            token = await self._async_get_access_token()
+        except CourierProviderAuthError:
+            raise
+        except CourierProviderError:
+            return self._failed_update("Cargus nu poate improspata autentificarea momentan.")
         if not phone or not token:
             raise CourierProviderError("Cargus nu este configurat complet.")
 
+        if time.monotonic() < self._retry_at:
+            self.debug_info["parcel_source"] = "backoff_cache"
+            self.debug_info["retry_in_seconds"] = round(self._retry_at - time.monotonic())
+            return list(self._partial_display or self._cached_parcels or [])
+
         now = time.time()
         if (
-            self._cached_parcels is not None
+            self._has_live_snapshot and self._cached_parcels is not None
             and self._cached_parcels_at is not None
             and now - self._cached_parcels_at < CARGUS_PARCEL_CACHE_SECONDS
         ):
-            self.debug_info.update(
-                {
-                    "parcel_source": "cache",
-                    "parcel_cache_age_seconds": round(now - self._cached_parcels_at),
-                    "unique_parcels": len(self._cached_parcels),
-                }
-            )
+            self.debug_info.update({
+                "parcel_source": "cache",
+                "parcel_cache_age_seconds": round(now - self._cached_parcels_at),
+                "unique_parcels": len(self._cached_parcels),
+            })
             return list(self._cached_parcels)
 
+        deadline = time.monotonic() + CARGUS_DATA_BUDGET
         errors: list[str] = []
         items: list[dict[str, Any]] = []
+        completed_lists = 0
         for shipment_type in CARGUS_SHIPMENT_TYPES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                errors.append("list_budget_exhausted")
+                break
             try:
-                page_items = await self._async_fetch_awb_list(
-                    shipment_type=shipment_type,
-                    phone=phone,
-                    token=token,
-                )
-            except CourierProviderError as err:
-                errors.append(f"shipmentType={shipment_type}:{err}")
+                async with asyncio.timeout(remaining):
+                    page_items = await self._async_fetch_awb_list(
+                        shipment_type=shipment_type, phone=phone, token=token,
+                    )
+            except CourierProviderAuthError:
+                raise
+            except (CourierProviderError, TimeoutError):
+                errors.append(f"shipmentType={shipment_type}:indisponibil")
                 continue
+            completed_lists += 1
             for item in page_items:
                 item_copy = dict(item)
                 item_copy["__cargus_shipment_type"] = shipment_type
                 items.append(item_copy)
 
         unique_items = _deduplicate_items(items)
-        enriched_items = await self._async_enrich_items_with_details(
-            unique_items,
-            phone=phone,
-            token=token,
-            errors=errors,
+        # O lista partiala nu poate sterge colete din cache si nu declanseaza notificari.
+        if completed_lists != len(CARGUS_SHIPMENT_TYPES):
+            partial = [p for item in unique_items if (p := self._parse_parcel(item)) is not None]
+            self.debug_info.update({"completed_lists": completed_lists, "errors": errors})
+            return self._failed_update("Cargus: lista incompleta. Datele vor fi reincarcate automat.", partial)
+
+        parcels = await self._async_enrich_items_with_details(
+            unique_items, phone=phone, token=token, errors=errors, deadline=deadline,
         )
-
-        parcels: list[Parcel] = []
-        seen: set[str] = set()
-        for item in enriched_items:
-            parcel = self._parse_parcel(item)
-            if parcel is None or parcel.unique_key in seen:
-                continue
-            seen.add(parcel.unique_key)
-            parcels.append(parcel)
-
         self._cached_parcels = list(parcels)
         self._cached_parcels_at = time.time()
-        self.debug_info.update(
-            {
-                "parcel_source": "api",
-                "shipment_types": list(CARGUS_SHIPMENT_TYPES),
-                "raw_items": len(items),
-                "unique_items": len(unique_items),
-                "details_requested": min(len(unique_items), CARGUS_MAX_DETAILS_PER_UPDATE),
-                "unique_parcels": len(parcels),
-                "errors": errors,
-                "phone_format": "international" if phone.startswith("+") else "local",
-                "token_present": bool(token),
-                "refresh_token_present": bool(self.entry.data.get(CONF_CARGUS_REFRESH_TOKEN)),
-            }
+        self._has_live_snapshot = True
+        self._partial_display = None
+        self._failure_count = 0
+        self._retry_at = 0.0
+        self.notifications_ready = True
+        self.last_error = (
+            "Cargus: unele detalii sunt indisponibile momentan." if "details_partial" in errors else None
         )
+        await self._disk_cache.async_save(parcels, self._cached_parcels_at)
+        self.debug_info.update({
+            "parcel_source": "api",
+            "completed_lists": completed_lists,
+            "shipment_types": list(CARGUS_SHIPMENT_TYPES),
+            "raw_items": len(items),
+            "unique_items": len(unique_items),
+            "unique_parcels": len(parcels),
+            "errors": errors,
+            "retry_in_seconds": 0,
+            "phone_format": "international" if phone.startswith("+") else "local",
+            "token_present": bool(token),
+            "refresh_token_present": bool(self.entry.data.get(CONF_CARGUS_REFRESH_TOKEN)),
+        })
         return parcels
 
+    @timed("cargus.auth")
     async def _async_get_access_token(self, *, force_refresh: bool = False) -> str:
         """Returneaza un access token valid si serializeaza refresh-urile Cargus."""
 
@@ -301,6 +371,7 @@ class CargusProvider(CourierProvider):
             return access_token
 
 
+    @timed("cargus.full_login")
     async def _async_full_login(self, *, reason: str) -> str | None:
         """Obtine o familie noua de tokenuri folosind credentialele salvate."""
         email_value = str(self.entry.data.get(CONF_CARGUS_EMAIL, "")).strip()
@@ -333,6 +404,7 @@ class CargusProvider(CourierProvider):
         return access_token
 
 
+    @timed("cargus.list", count_items=True)
     async def _async_fetch_awb_list(
         self,
         *,
@@ -351,32 +423,70 @@ class CargusProvider(CourierProvider):
         data = _extract_payload_data(payload)
         if isinstance(data, list):
             return [item for item in data if isinstance(item, dict)]
-        return []
+        raise CourierProviderError("Cargus a returnat o lista invalida.")
 
+    @timed("cargus.enrich", count_items=True)
     async def _async_enrich_items_with_details(
-        self,
-        items: list[dict[str, Any]],
-        *,
-        phone: str,
-        token: str,
-        errors: list[str],
-    ) -> list[dict[str, Any]]:
-        """Adauga detalii Cargus pentru primele colete unice."""
-
-        enriched: list[dict[str, Any]] = []
-        detail_calls = 0
+        self, items: list[dict[str, Any]], *, phone: str, token: str,
+        errors: list[str], deadline: float,
+    ) -> list[Parcel]:
+        """Prioritizeaza coletele active, reutilizeaza detaliile finalizate."""
+        old = {p.unique_key: p for p in (self._cached_parcels or [])}
+        result: dict[str, Parcel] = {}
+        candidates: list[tuple[int, str, dict[str, Any]]] = []
+        now = time.monotonic()
         for item in items:
-            item_copy = dict(item)
-            if detail_calls < CARGUS_MAX_DETAILS_PER_UPDATE:
-                details = await self._async_fetch_awb_details(item_copy, phone=phone, token=token)
-                if details:
-                    item_copy["__cargus_details"] = details
-                detail_calls += 1
-            enriched.append(item_copy)
+            base = self._parse_parcel(item)
+            if base is None:
+                continue
+            base = _with_summary_key(base, _summary_key(base))
+            key = base.unique_key
+            previous = old.get(key)
+            same = previous is not None and _same_parcel_status(base, previous)
+            has_details = bool(same and previous and previous.raw.get("debug_source", {}).get("details_present"))
+            result[key] = _merge_cached_details(base, previous) if has_details else base
+            if has_details and previous.is_final:
+                continue
+            if self._detail_retry_at.get(key, 0) > now:
+                continue
+            # Mai intai colete active fara detalii; apoi istoricul fara detalii;
+            # apoi actualizarea detaliilor deja cunoscute ale coletelor active.
+            priority = 2 if has_details else 1 if base.is_final else 0
+            candidates.append((priority, key, item))
 
-        self.debug_info["details_calls"] = detail_calls
-        return enriched
+        self._detail_retry_at = {key: when for key, when in self._detail_retry_at.items() if key in result}
+        detail_calls = failures = successes = 0
+        for _, key, item in sorted(candidates, key=lambda x: x[0]):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or detail_calls >= CARGUS_MAX_DETAILS_PER_UPDATE or failures >= CARGUS_DETAIL_FAILURE_LIMIT:
+                break
+            detail_calls += 1
+            try:
+                async with asyncio.timeout(remaining):
+                    details = await self._async_fetch_awb_details(item, phone=phone, token=token)
+            except TimeoutError:
+                details = None
+            if not details:
+                failures += 1
+                self._detail_retry_at[key] = time.monotonic() + CARGUS_DETAIL_RETRY_SECONDS
+                continue
+            enriched = self._parse_parcel({**item, "__cargus_details": details})
+            if enriched is not None:
+                result[key] = _with_summary_key(enriched, result[key].raw["debug_source"]["summary_key"])
+                successes += 1
+                failures = 0
+                self._detail_retry_at.pop(key, None)
+        if detail_calls < len(candidates) or successes < detail_calls:
+            errors.append("details_partial")
+        self.debug_info.update({
+            "details_requested": detail_calls,
+            "details_calls": detail_calls,
+            "details_success": successes,
+            "details_deferred": len(candidates) - successes,
+        })
+        return list(result.values())
 
+    @timed("cargus.details")
     async def _async_fetch_awb_details(
         self,
         item: dict[str, Any],
@@ -398,6 +508,8 @@ class CargusProvider(CourierProvider):
                 token=token,
                 params={"BarCode": awb, "forSender": str(is_sender).lower(), "lang": CARGUS_LANGUAGE},
             )
+        except CourierProviderAuthError:
+            raise
         except CourierProviderError as err:
             self.debug_info["details_errors"] = int(self.debug_info.get("details_errors", 0)) + 1
             self.debug_info["details_last_error"] = str(err)
@@ -469,11 +581,12 @@ class CargusProvider(CourierProvider):
 
         headers = _build_headers(phone=phone, token=token)
         try:
-            async with self._session.get(
+            async with timed_http("cargus.http.list" if path == "/api/Awbs/AwbList" else "cargus.http.details" if path == "/api/Awbs/FullAwb" else "cargus.http.other", self._session.get(
                 f"{CARGUS_API_BASE}{path}",
                 headers=headers,
                 params=params,
-            ) as response:
+                timeout=ClientTimeout(total=CARGUS_REQUEST_TIMEOUT),
+            )) as response:
                 payload: Any = None
                 if response.status < 400:
                     payload = await response.json(content_type=None)
@@ -481,10 +594,11 @@ class CargusProvider(CourierProvider):
                     # Corpul de eroare nu este pastrat pentru a evita date sensibile.
                     await response.read()
                 return response.status, payload
-        except ClientError as err:
+        except (ClientError, TimeoutError, ValueError) as err:
             raise CourierProviderError("Cargus nu poate fi interogat momentan.") from err
 
 
+    @timed_sync("cargus.normalize")
     def _parse_parcel(self, item: dict[str, Any]) -> Parcel | None:
         """Mapeaza un item Cargus in modelul comun Parcel."""
 
@@ -583,6 +697,59 @@ class CargusProvider(CourierProvider):
         )
 
 
+def _summary_key(parcel: Parcel) -> str:
+    status = parcel.normalized_status.value
+    if parcel.normalized_status == NormalizedStatus.UNKNOWN:
+        status += "|" + (parcel.original_status or "")
+    payload = (str(parcel.direction), status, parcel.last_update.isoformat() if parcel.last_update else None)
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+def _with_summary_key(parcel: Parcel, key: str) -> Parcel:
+    return replace(parcel, raw={
+        **parcel.raw, "debug_source": {**parcel.raw.get("debug_source", {}), "summary_key": key},
+    })
+
+
+def _same_parcel_status(base: Parcel, previous: Parcel) -> bool:
+    """Nu reutiliza detalii atunci cand lista indica o tranzitie noua."""
+    previous_key = previous.raw.get("debug_source", {}).get("summary_key")
+    if previous_key:
+        return (
+            previous_key == _summary_key(base)
+            and base.normalized_status in (previous.normalized_status, NormalizedStatus.UNKNOWN)
+        )
+    return (
+        base.direction == previous.direction
+        and base.last_update == previous.last_update
+        and (
+            base.normalized_status == previous.normalized_status
+            or (base.normalized_status == NormalizedStatus.UNKNOWN
+                and bool(base.original_status)
+                and base.original_status == previous.original_status)
+        )
+    )
+
+
+def _merge_cached_details(base: Parcel, previous: Parcel) -> Parcel:
+    """Completeaza campurile lipsa din lista, fara a schimba AWB-ul/statusul nou."""
+    return replace(
+        base,
+        normalized_status=previous.normalized_status if base.normalized_status == NormalizedStatus.UNKNOWN else base.normalized_status,
+        original_status=base.original_status or previous.original_status,
+        last_update=base.last_update or previous.last_update,
+        sender=base.sender or previous.sender,
+        recipient=base.recipient or previous.recipient,
+        current_location=base.current_location or previous.current_location,
+        delivered_at=base.delivered_at or previous.delivered_at,
+        locker_name=base.locker_name or previous.locker_name,
+        cash_on_delivery=base.cash_on_delivery if base.cash_on_delivery is not None else previous.cash_on_delivery,
+        is_locker=base.is_locker or previous.is_locker,
+        events=previous.events or base.events,
+        raw={**base.raw, "debug_source": {**base.raw.get("debug_source", {}), "details_present": True, "cached": True}},
+    )
+
+
 def _effective_refresh_lifetime(
     refresh_token: str, declared_seconds: int | None
 ) -> tuple[int, str]:
@@ -642,7 +809,7 @@ async def _async_refresh_cargus_token(session: Any, refresh_token: str) -> dict[
     }
 
     try:
-        async with session.post(CARGUS_TOKEN_URL, data=data, headers=headers) as response:
+        async with timed_http("cargus.http.token", session.post(CARGUS_TOKEN_URL, data=data, headers=headers, timeout=ClientTimeout(total=CARGUS_REQUEST_TIMEOUT))) as response:
             try:
                 payload = await response.json(content_type=None)
             except (TypeError, ValueError):
@@ -665,7 +832,7 @@ async def _async_refresh_cargus_token(session: Any, refresh_token: str) -> dict[
                 raise CargusTokenRefreshError(
                     f"Cargus token HTTP {response.status}", safe_debug
                 )
-    except ClientError as err:
+    except (ClientError, TimeoutError) as err:
         raise CourierProviderError(
             "Cargus nu poate improspata autentificarea momentan."
         ) from err
@@ -784,6 +951,7 @@ def _extract_payload_data(payload: Any) -> Any:
     return payload
 
 
+@timed_sync("cargus.normalize")
 def _deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deduplica itemurile Cargus dupa AWB."""
 

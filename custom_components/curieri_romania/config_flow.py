@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .performance import timed_sync_http
+
 import base64
 import hashlib
 import json
@@ -1880,7 +1882,7 @@ def _sync_login_cargus_with_password(email_value: str, password: str) -> dict[st
     }
 
     try:
-        response = session.get(
+        response = timed_sync_http("cargus.http.full_login.authorize", session.get,
             authorization_url,
             headers=browser_headers,
             allow_redirects=True,
@@ -1926,7 +1928,7 @@ def _sync_login_cargus_with_password(email_value: str, password: str) -> dict[st
     )
 
     try:
-        post_response = session.post(
+        post_response = timed_sync_http("cargus.http.full_login.credentials", session.post,
             self_asserted_url,
             headers=post_headers,
             data=post_body,
@@ -1969,7 +1971,7 @@ def _sync_login_cargus_with_password(email_value: str, password: str) -> dict[st
     }
 
     try:
-        confirmed_response = session.get(
+        confirmed_response = timed_sync_http("cargus.http.full_login.confirm", session.get,
             confirmed_url,
             headers=confirmed_headers,
             allow_redirects=False,
@@ -2020,7 +2022,7 @@ def _sync_login_cargus_with_password(email_value: str, password: str) -> dict[st
     }
 
     try:
-        token_response = session.post(
+        token_response = timed_sync_http("cargus.http.full_login.token", session.post,
             CARGUS_TOKEN_URL,
             headers=token_headers,
             data=token_payload,

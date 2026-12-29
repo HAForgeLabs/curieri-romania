@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from dataclasses import replace
 import logging
 from typing import Any
 
@@ -29,6 +30,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .performance import run_timed, stage
 from .models import ParcelSnapshot
 from .notify import async_handle_parcel_notifications
 from .license_access import async_courier_allowed_by_license
@@ -56,6 +58,8 @@ class CurieriRomaniaCoordinator(DataUpdateCoordinator[ParcelSnapshot]):
         )
         self.entry = entry
         self.providers: list[CourierProvider] = self._build_providers(hass, entry)
+        self.defer_initial_refresh = any(isinstance(provider, CargusProvider) for provider in self.providers)
+        self._initial_cache_only = self.defer_initial_refresh
 
     def _build_providers(self, hass: HomeAssistant, entry: ConfigEntry) -> list[CourierProvider]:
         """Construieste providerii activi."""
@@ -83,10 +87,15 @@ class CurieriRomaniaCoordinator(DataUpdateCoordinator[ParcelSnapshot]):
             providers.append(GLSProvider(hass, entry))
         return providers
 
+    @run_timed("update.total")
     async def _async_update_data(self) -> ParcelSnapshot:
         """Actualizeaza datele de la providerii activi."""
 
         parcels = []
+        notification_parcels = []
+        notifications_ready = not self.defer_initial_refresh
+        cache_only = self._initial_cache_only
+        self._initial_cache_only = False
         errors: dict[str, str] = {}
         debug: dict[str, Any] = {
             "entry_title": self.entry.title,
@@ -108,7 +117,9 @@ class CurieriRomaniaCoordinator(DataUpdateCoordinator[ParcelSnapshot]):
             "providers": {},
         }
 
-        if not await async_courier_allowed_by_license(self.hass, self.entry):
+        with stage("update.license_access"):
+            allowed = await async_courier_allowed_by_license(self.hass, self.entry)
+        if not allowed:
             debug["warning"] = "blocked_by_license"
             errors["license"] = "Curier dezactivat fara licenta activa. Prima intrare de curier ramane disponibila in modul gratuit."
             return ParcelSnapshot(
@@ -121,11 +132,37 @@ class CurieriRomaniaCoordinator(DataUpdateCoordinator[ParcelSnapshot]):
         if not self.providers:
             debug["warning"] = "no_active_provider"
 
+        if cache_only:
+            # Nu interogam niciun API si nu modificam istoricul de notificari.
+            # Prima sincronizare live este lansata dupa configurarea platformelor.
+            for provider in self.providers:
+                if isinstance(provider, CargusProvider):
+                    cached = await provider.async_load_cached_parcels()
+                    parcels.extend(cached)
+                    debug["providers"][provider.courier_code] = _provider_debug(provider, len(cached))
+            debug["warning"] = "initial_refresh_in_background"
+            debug["total_parcels"] = len(parcels)
+            return ParcelSnapshot(
+                parcels=tuple(parcels),
+                updated_at=None,
+                errors={"cargus": "Actualizarea initiala Cargus ruleaza in fundal."},
+                debug=debug,
+            )
+
         for provider in self.providers:
             try:
                 provider_parcels = await provider.async_get_parcels()
                 parcels.extend(provider_parcels)
-                debug["providers"][provider.courier_code] = _provider_debug(provider, len(provider_parcels))
+                if isinstance(provider, CargusProvider):
+                    if provider.last_error:
+                        errors[provider.courier_code] = provider.last_error
+                    if provider.notifications_ready:
+                        notification_parcels.extend(provider_parcels)
+                        notifications_ready = True
+                else:
+                    notification_parcels.extend(provider_parcels)
+                    notifications_ready = True
+                debug["providers"][provider.courier_code] = _provider_debug(provider, len(provider_parcels), errors.get(provider.courier_code))
             except CourierProviderAuthError as err:
                 debug["providers"][provider.courier_code] = _provider_debug(provider, 0, str(err))
                 _LOGGER.warning(
@@ -152,10 +189,15 @@ class CurieriRomaniaCoordinator(DataUpdateCoordinator[ParcelSnapshot]):
             debug=debug,
         )
 
-        try:
-            await async_handle_parcel_notifications(self.hass, snapshot, self.entry)
-        except Exception as err:  # pragma: no cover - protectie runtime HA
-            _LOGGER.debug("Curieri Romania: verificarea notificarilor a esuat: %s", err)
+        if notifications_ready:
+            try:
+                with stage("update.notifications"):
+                    # Nu notificam din snapshotul Cargus partial sau restaurat de pe disc.
+                    await async_handle_parcel_notifications(
+                        self.hass, replace(snapshot, parcels=tuple(notification_parcels)), self.entry,
+                    )
+            except Exception as err:  # pragma: no cover - protectie runtime HA
+                _LOGGER.debug("Curieri Romania: verificarea notificarilor a esuat: %s", err)
 
         return snapshot
 

@@ -160,16 +160,6 @@ def _should_send_for_settings(parcel: Parcel, *, is_new: bool, settings: dict[st
         return bool(settings.get(CONF_NOTIFY_RETURNED, True))
     return bool(settings.get(CONF_NOTIFY_STATUS_CHANGE, True))
 
-_IMPORTANT_STATUSES = {
-    NormalizedStatus.OUT_FOR_DELIVERY,
-    NormalizedStatus.AVAILABLE_LOCKER,
-    NormalizedStatus.AVAILABLE_PICKUP_POINT,
-    NormalizedStatus.DELIVERED,
-    NormalizedStatus.DELIVERY_FAILED,
-    NormalizedStatus.RETURNED,
-    NormalizedStatus.PROBLEM,
-}
-
 
 def _safe_key(value: str) -> str:
     """Normalizeaza o valoare pentru ID-uri de notificari."""
@@ -192,10 +182,86 @@ def _status_value(parcel: Parcel) -> str:
 def _status_fingerprint(parcel: Parcel) -> str:
     """Construieste amprenta folosita pentru evitarea notificarilor duplicate."""
 
-    original = str(parcel.original_status or "").strip()
-    normalized = _status_value(parcel)
-    location = str(parcel.current_location or parcel.locker_name or parcel.delivery_point_address or "").strip()
-    return f"{normalized}|{original}|{location}"
+    # Doar statusul normalizat reprezinta o tranzitie notificabila.
+    # Textul original, locatia si detaliile pot varia la fiecare interogare.
+    return _status_value(parcel)
+
+
+_NOTIFICATION_EVENT_SCHEMA = 2
+_MAX_SENT_EVENTS = 32
+
+
+def _event_datetime(value: Any) -> datetime | None:
+    """Normalizeaza datele pentru comparatii si deduplicare intre conturi."""
+    if not value:
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _event_time(value: Any) -> str | None:
+    parsed = _event_datetime(value)
+    return parsed.isoformat() if parsed is not None else None
+
+
+def _ignore_status_observation(previous: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Nu inlocuieste un status cunoscut cu date incomplete sau mai vechi."""
+    old_status = previous.get("status")
+    new_status = state["status"]
+    if old_status == new_status:
+        return False
+    if old_status in (None, "", NormalizedStatus.UNKNOWN.value):
+        return False
+    if new_status == NormalizedStatus.UNKNOWN.value:
+        return True
+    old_time = _event_datetime(previous.get("last_update"))
+    new_time = _event_datetime(state.get("last_update"))
+    if old_time is not None and new_time is not None and new_time < old_time:
+        return True
+    if previous.get("is_final") or old_status in {
+        NormalizedStatus.DELIVERED.value,
+        NormalizedStatus.RETURNED.value,
+        NormalizedStatus.CANCELLED.value,
+    }:
+        # Un colet inchis se poate reactiva doar cu un eveniment confirmat
+        # strict mai nou; o lista incompleta nu poate redeschide coletul.
+        reference = old_time
+        if reference is None or (
+            previous.get("notification_event_schema") == _NOTIFICATION_EVENT_SCHEMA
+            and not previous.get("event_time")
+        ):
+            seen_time = _event_datetime(previous.get("status_seen_at")) or _event_datetime(previous.get("seen_at"))
+            if seen_time is not None and (reference is None or seen_time > reference):
+                reference = seen_time
+        return reference is None or new_time is None or new_time <= reference
+    return False
+
+
+def _notification_event_hash(status: str, event_time: str | None) -> str:
+    return hashlib.sha256(f"v2|{status}|{event_time or ''}".encode()).hexdigest()
+
+
+def _event_already_sent(
+    history: list[dict[str, Any]], status: str, event_time: str | None, event_hash: str,
+) -> bool:
+    """Deduplica acelasi eveniment pe acelasi telefon, inclusiv intre conturi."""
+    if not history:
+        return False
+    # Fara timestamp nu blocam pentru totdeauna revenirea la un status
+    # dupa o alta tranzitie reala; comparam ultima livrare confirmata.
+    last = history[-1]
+    if last.get("status") == status and (
+        not event_time or not last.get("event_time")
+    ):
+        return True
+    if event_time:
+        return any(item.get("event") == event_hash for item in history)
+    return False
 
 
 def _parcel_state(parcel: Parcel) -> dict[str, Any]:
@@ -207,7 +273,7 @@ def _parcel_state(parcel: Parcel) -> dict[str, Any]:
         "status": _status_value(parcel),
         "original_status": parcel.original_status or "",
         "fingerprint": _status_fingerprint(parcel),
-        "last_update": parcel.last_update.isoformat() if parcel.last_update else None,
+        "last_update": _event_time(parcel.last_update),
         "seen_at": datetime.now(timezone.utc).isoformat(),
         "is_final": bool(parcel.is_final),
     }
@@ -301,9 +367,7 @@ def _build_message(parcel: Parcel, *, is_new: bool) -> str:
 def _should_notify_status_change(parcel: Parcel) -> bool:
     """Decide daca statusul curent merita notificare."""
 
-    if parcel.normalized_status in _IMPORTANT_STATUSES:
-        return True
-    return bool(parcel.original_status)
+    return parcel.normalized_status != NormalizedStatus.UNKNOWN
 
 
 async def async_handle_parcel_notifications(
@@ -335,33 +399,75 @@ async def _async_process_parcel_notifications(hass: HomeAssistant, snapshot: Par
         if previous is None and entry_id:
             previous = await store.async_get_parcel_state(parcel.unique_key)
         state = _parcel_state(parcel)
-        fingerprint = state["fingerprint"]
         is_new = previous is None
-        changed = is_new or previous.get("fingerprint") != fingerprint
-        pending = previous.get("pending", {}) if previous and not changed else {}
+        if previous is not None and _ignore_status_observation(previous, state):
+            # Pastreaza statusul stabil si eventualul retry, nu datele vechi.
+            # Actualizarea panelului ramane independenta de notificari.
+            state = {
+                **previous,
+                "status_seen_at": previous.get("status_seen_at") or previous.get("seen_at") or state["seen_at"],
+                "seen_at": state["seen_at"],
+                "account_entry_id": entry_id,
+            }
+            await store.async_set_parcel_state(key, state)
+            continue
+
+        previous_known = bool(previous and previous.get("status") not in (None, "", NormalizedStatus.UNKNOWN.value))
+        changed = is_new or previous.get("status") != state["status"]
+        migrated = bool(previous and previous.get("notification_event_schema") != _NOTIFICATION_EVENT_SCHEMA)
+        observed_event_time = state["last_update"]
+        if previous_known:
+            old_time = _event_datetime(previous.get("last_update"))
+            new_time = _event_datetime(observed_event_time)
+            if old_time is not None and (new_time is None or new_time < old_time):
+                # Pastreaza cea mai noua data confirmata, chiar daca o
+                # tranzitie acceptata nu contine propriul timestamp.
+                state["last_update"] = old_time.isoformat()
+        state["status_seen_at"] = (
+            previous.get("status_seen_at") or previous.get("seen_at") or state["seen_at"]
+        ) if previous and not changed else state["seen_at"]
+
+        # Un eveniment vechi din schema anterioara putea fi generat doar
+        # de locatie. Nu reluam acele retry-uri la migrare.
+        pending = previous.get("pending", {}) if previous and not changed and not migrated else {}
         pending = {target: value for target, value in pending.items() if isinstance(value, dict)} if isinstance(pending, dict) else {}
-        is_new_event = is_new if changed else bool(previous.get("event_is_new", False)) if previous else False
+        if changed:
+            is_new_event = not previous_known
+            event_time = observed_event_time
+        else:
+            is_new_event = bool(previous.get("event_is_new", False))
+            event_time = state["last_update"] if migrated else previous.get("event_time")
+        event_time = _event_time(event_time)
+        event_hash = _notification_event_hash(state["status"], event_time)
+        state["notification_event_schema"] = _NOTIFICATION_EVENT_SCHEMA
+        state["event_time"] = event_time
         state["event_is_new"] = is_new_event
         state["account_entry_id"] = entry_id
         state["pending"] = {}
+
         should_send = (changed or bool(pending)) and (initialized or previous is not None)
+        # Coletele finalizate apar frecvent pentru prima data (sau reapar)
+        # in istoricul curierului. Nu sunt colete noi si nu genereaza alerte.
+        if is_new_event and parcel.is_final:
+            should_send = False
         should_send = should_send and _should_send_for_settings(parcel, is_new=is_new_event, settings=settings)
-        should_send = should_send and (is_new_event or _should_notify_status_change(parcel))
+        should_send = should_send and _should_notify_status_change(parcel)
         if should_send and targets:
             ledger_key = "__delivery__" + hashlib.sha256(parcel.unique_key.encode()).hexdigest()
             current_keys.add(ledger_key)
             ledger = await store.async_get_parcel_state(ledger_key) or {}
             sent = ledger.get("sent", {})
             sent = sent if isinstance(sent, dict) else {}
-            event_hash = hashlib.sha256(f"{fingerprint}|{state.get('last_update') or ''}".encode()).hexdigest()
             now = time.time()
             selected = []
             for target in targets:
                 history = sent.pop(target, [])
                 history = history if isinstance(history, list) else []
-                history = [item for item in history if isinstance(item, dict) and isinstance(item.get("at"), (int, float)) and now - item["at"] < 7 * 86400][-16:]
+                # Retinem istoricul limitat pe AWB, fara expirarea de 7 zile.
+                # Curatarea storage-ului ramane responsabila de retentie.
+                history = [item for item in history if isinstance(item, dict) and isinstance(item.get("at"), (int, float))][-_MAX_SENT_EVENTS:]
                 sent[target] = history
-                if any(item.get("event") == event_hash for item in history):
+                if _event_already_sent(history, state["status"], event_time, event_hash):
                     continue
                 if not changed and (target not in pending or now < float(pending[target].get("retry_at", 0))):
                     if target in pending:
@@ -376,7 +482,10 @@ async def _async_process_parcel_notifications(hass: HomeAssistant, snapshot: Par
                 success = await _async_send_notification(hass, title, message, _notification_id(parcel, "new" if is_new_event else "status"), targets=selected)
                 for target in selected:
                     if target in success:
-                        sent[target] = (sent.get(target, []) + [{"event": event_hash, "at": now}])[-16:]
+                        sent[target] = (sent.get(target, []) + [{
+                            "event": event_hash, "status": state["status"],
+                            "event_time": event_time, "at": now,
+                        }])[-_MAX_SENT_EVENTS:]
                     else:
                         attempts = min(5, int(pending.get(target, {}).get("attempts", 0)) + 1)
                         state["pending"][target] = {"attempts": attempts, "retry_at": now + min(3600, 300 * 2 ** (attempts - 1))}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..performance import timed, timed_http, timed_sync
+
 from datetime import datetime, timedelta, timezone
 import logging
 from zoneinfo import ZoneInfo
@@ -55,6 +57,7 @@ class FanCourierProvider(CourierProvider):
         self._client_ids: list[str] = []
         self.debug_info: dict[str, Any] = {}
 
+    @timed("fan.total", count_items=True)
     async def async_get_parcels(self) -> list[Parcel]:
         """Returneaza coletele FAN Courier active si istorice."""
 
@@ -122,6 +125,7 @@ class FanCourierProvider(CourierProvider):
         )
         return parcels
 
+    @timed("fan.auth")
     async def _async_login(self) -> None:
         """Autentifica providerul FAN Courier si salveaza tokenul in memorie."""
 
@@ -138,11 +142,11 @@ class FanCourierProvider(CourierProvider):
             raise CourierProviderError("FAN Courier nu este configurat complet.")
 
         try:
-            async with self._session.post(
+            async with timed_http("fan.http.login", self._session.post(
                 f"{FAN_API_BASE}/mobile/v2/login",
                 headers=self._headers(api_key=api_key, authorized=False),
                 json={"username": username, "password": password},
-            ) as response:
+            )) as response:
                 if response.status in (400, 401, 403):
                     raise CourierProviderAuthError("Autentificare FAN Courier expirata. Reconecteaza contul.")
                 if response.status >= 400:
@@ -197,10 +201,10 @@ class FanCourierProvider(CourierProvider):
 
         api_key = self._api_key
         try:
-            async with self._session.get(
+            async with timed_http("fan.http.client_ids", self._session.get(
                 f"{FAN_API_BASE}/reports/mobile/branches",
                 headers=self._headers(api_key=api_key, authorized=True),
-            ) as response:
+            )) as response:
                 if response.status in (401, 403):
                     self._token = None
                     raise CourierProviderError("Autentificare FAN Courier expirata. Reconecteaza contul.")
@@ -227,6 +231,7 @@ class FanCourierProvider(CourierProvider):
 
         return client_ids, len(data)
 
+    @timed("fan.list", count_items=True)
     async def _async_fetch_paginated_awbs(
         self,
         endpoint: str,
@@ -308,11 +313,11 @@ class FanCourierProvider(CourierProvider):
 
         api_key = self._api_key
         try:
-            async with self._session.get(
+            async with timed_http("fan.http.list." + (endpoint if endpoint in ("active", "registered", "history") else "other"), self._session.get(
                 f"{FAN_API_BASE}/mobile/v2/awb/{endpoint}",
                 headers=self._headers(api_key=api_key, authorized=True),
                 params=params,
-            ) as response:
+            )) as response:
                 if response.status in (401, 403):
                     self._token = None
                     raise CourierProviderError("Autentificare FAN Courier expirata. Reconecteaza contul.")
@@ -326,6 +331,7 @@ class FanCourierProvider(CourierProvider):
             raise CourierProviderError("raspuns fara status success")
         return payload
 
+    @timed("fan.enrich", count_items=True)
     async def _async_enrich_items_with_details(
         self,
         items: list[dict[str, Any]],
@@ -360,6 +366,7 @@ class FanCourierProvider(CourierProvider):
         self.debug_info["details_errors"] = int(self.debug_info.get("details_errors", 0)) + 1
         self.debug_info["details_last_error"] = reason
 
+    @timed("fan.details")
     async def _async_fetch_awb_details(
         self,
         item: dict[str, Any],
@@ -385,11 +392,11 @@ class FanCourierProvider(CourierProvider):
         }
 
         try:
-            async with self._session.get(
+            async with timed_http("fan.http.details", self._session.get(
                 f"{FAN_API_BASE}/mobile/v2/awb/details",
                 headers=self._headers(api_key=self._api_key, authorized=True),
                 params=params,
-            ) as response:
+            )) as response:
                 if response.status in (401, 403):
                     self._token = None
                     self._record_detail_error("autentificare expirata")
@@ -435,6 +442,7 @@ class FanCourierProvider(CourierProvider):
             headers["authorization"] = f"Bearer {self._token}"
         return headers
 
+    @timed_sync("fan_courier.normalize")
     def _parse_parcel(self, item: dict[str, Any]) -> Parcel | None:
         """Mapeaza un item FAN Courier in modelul comun Parcel."""
 
@@ -520,6 +528,7 @@ class FanCourierProvider(CourierProvider):
         )
 
 
+@timed_sync("fan_courier.normalize")
 def _deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deduplica itemurile FAN pastrand ordinea active -> registered -> history."""
 

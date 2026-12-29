@@ -1,11 +1,18 @@
 {
   "domain": "curieri_romania",
   "name": "Curieri Romania",
+  "categories": [
+    "productivity_information"
+  ],
   "codeowners": [
     "@HAForgeLabs"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
+    "http",
     "panel_custom"
   ],
   "documentation": "https://github.com/HAForgeLabs/curieri-romania",
@@ -13,5 +20,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/HAForgeLabs/curieri-romania/issues",
   "requirements": [],
-  "version": "1.0.16"
+  "version": "1.0.17"
 }
