@@ -1,4 +1,4 @@
-const PANEL_VERSION = "1.0.16";
+const PANEL_VERSION = "1.0.17b4";
 const PANEL_ELEMENT_NAME = `curieri-romania-panel-${PANEL_VERSION.replaceAll(".", "-")}`;
 
 class CurieriRomaniaPanel extends HTMLElement {
