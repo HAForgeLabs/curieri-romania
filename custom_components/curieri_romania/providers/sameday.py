@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..performance import timed, timed_http, timed_sync
+
 from dataclasses import replace
 from datetime import datetime
 import time
@@ -60,6 +62,7 @@ class SamedayProvider(CourierProvider):
 
         return dict(self._debug_info)
 
+    @timed("sameday.total", count_items=True)
     async def async_get_parcels(self) -> list[Parcel]:
         """Returneaza coletele Sameday."""
 
@@ -247,6 +250,7 @@ class SamedayProvider(CourierProvider):
 
         return parcels
 
+    @timed("sameday.history")
     async def async_get_history(self, page_number: int = 1, page_size: int = 20) -> dict[str, Any]:
         """Returneaza istoricul coletelor primite."""
 
@@ -254,6 +258,7 @@ class SamedayProvider(CourierProvider):
             f"/api/awbs/history?pageNumber={page_number}&pageSize={page_size}&api-version={SAMEDAY_API_VERSION}"
         )
 
+    @timed("sameday.sent_history")
     async def async_get_sent_c2c_history(self, page_number: int = 1, page_size: int = 20, history_type: int = 0) -> dict[str, Any]:
         """Returneaza istoricul coletelor trimise C2C."""
 
@@ -261,6 +266,7 @@ class SamedayProvider(CourierProvider):
             f"/api/awbs/history-senderC2C?type={history_type}&pageNumber={page_number}&pageSize={page_size}"
         )
 
+    @timed("sameday.details")
     async def async_get_details(self, awb: str) -> dict[str, Any]:
         """Returneaza detaliile unui AWB."""
 
@@ -282,7 +288,7 @@ class SamedayProvider(CourierProvider):
         }
         request_debug: dict[str, Any] = {"path": _safe_debug_path(path)}
         try:
-            async with self._session.get(f"{SAMEDAY_API_BASE}{path}", headers=headers) as response:
+            async with timed_http("sameday.http." + ("dashboard" if path.startswith("/api/awbs?") else "sent_history" if path.startswith("/api/awbs/history-senderC2C?") else "history" if path.startswith("/api/awbs/history?") else "details" if path.startswith("/api/awbs/") else "other"), self._session.get(f"{SAMEDAY_API_BASE}{path}", headers=headers)) as response:
                 request_debug["status"] = response.status
                 if response.status == 401:
                     self._debug_info["last_error"] = "http_401"
@@ -301,6 +307,7 @@ class SamedayProvider(CourierProvider):
         request_debug["response_keys"] = sorted(str(key) for key in data.keys())
         return data
 
+    @timed("sameday.auth")
     async def _async_ensure_valid_token(self) -> None:
         """Reimprospateaza tokenul Sameday daca este aproape expirat."""
 
@@ -332,11 +339,11 @@ class SamedayProvider(CourierProvider):
         }
         headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
 
-        async with self._session.post(
+        async with timed_http("sameday.http.token", self._session.post(
             f"{SAMEDAY_IDENTITY_BASE}/connect/token",
             data=payload,
             headers=headers,
-        ) as response:
+        )) as response:
             self._debug_info["refresh_status"] = response.status
             if response.status >= 400:
                 self._debug_info["last_error"] = f"refresh_http_{response.status}"
@@ -359,6 +366,7 @@ class SamedayProvider(CourierProvider):
         self.hass.config_entries.async_update_entry(self._entry, data=new_data)
         self._debug_info["refresh_success"] = True
 
+    @timed_sync("sameday.normalize")
     def _parse_dashboard_parcel(
         self,
         item: dict[str, Any],
@@ -450,6 +458,7 @@ class SamedayProvider(CourierProvider):
         )
 
 
+    @timed_sync("sameday.normalize")
     def _enrich_parcel_from_details(self, parcel: Parcel, details: dict[str, Any]) -> Parcel:
         """Completeaza un colet activ cu detaliile din endpointul de AWB."""
 
@@ -527,6 +536,7 @@ class SamedayProvider(CourierProvider):
         )
 
 
+    @timed_sync("sameday.normalize")
     def _parse_history_parcel(self, item: dict[str, Any], direction: ParcelDirection) -> Parcel | None:
         """Parseaza un colet din istoricul Sameday."""
 

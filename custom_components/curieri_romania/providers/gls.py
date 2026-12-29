@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..performance import timed, timed_http, timed_sync
+
 from datetime import datetime, timezone
 import logging
 import time
@@ -60,6 +62,7 @@ class GLSProvider(CourierProvider):
         self._session = async_get_clientsession(hass)
         self.debug_info: dict[str, Any] = {}
 
+    @timed("gls.total", count_items=True)
     async def async_get_parcels(self) -> list[Parcel]:
         """Returneaza coletele GLS din contul mobil."""
 
@@ -109,6 +112,7 @@ class GLSProvider(CourierProvider):
         )
         return parcels
 
+    @timed("gls.auth")
     async def _async_get_access_token(self, *, force_refresh: bool = False) -> str:
         """Returneaza un access token GLS valid, folosind refresh tokenul salvat."""
 
@@ -138,6 +142,7 @@ class GLSProvider(CourierProvider):
         self.debug_info["token_expires_in"] = expires_in
         return access_token
 
+    @timed("gls.recently", count_items=True)
     async def _async_fetch_recently(self, token: str) -> list[dict[str, Any]]:
         """Citeste coletele active/recente GLS."""
 
@@ -162,6 +167,7 @@ class GLSProvider(CourierProvider):
                     items.append(item)
         return items
 
+    @timed("gls.history", count_items=True)
     async def _async_fetch_history(self, token: str, *, direction: str) -> list[dict[str, Any]]:
         """Citeste istoricul GLS pentru directia ceruta."""
 
@@ -209,11 +215,11 @@ class GLSProvider(CourierProvider):
         try:
             for attempt in range(2):
                 headers = _build_headers(token)
-                async with self._session.get(
+                async with timed_http("gls.http.recently" if path == "/platform/v2/parcels/recently" else "gls.http.history" if path == "/platform/v1/parcels/history" else "gls.http.other", self._session.get(
                     f"{GLS_API_BASE}{path}",
                     headers=headers,
                     params=params,
-                ) as response:
+                )) as response:
                     if response.status == 401:
                         if attempt or not self.entry.data.get(CONF_GLS_REFRESH_TOKEN):
                             raise CourierProviderAuthError(
@@ -228,6 +234,7 @@ class GLSProvider(CourierProvider):
         except (ClientError, TimeoutError, ValueError) as err:
             raise CourierProviderError("GLS nu poate fi interogat momentan. Se va reincerca automat.") from err
 
+    @timed_sync("gls.normalize")
     def _parse_parcel(self, item: dict[str, Any]) -> Parcel | None:
         """Transforma un colet GLS in modelul comun."""
 
@@ -317,7 +324,7 @@ async def async_refresh_gls_token(session: Any, refresh_token: str) -> dict[str,
         "x-app-ver": GLS_APP_VERSION,
     }
     try:
-        async with session.post(GLS_TOKEN_URL, data=payload, headers=headers) as response:
+        async with timed_http("gls.http.token", session.post(GLS_TOKEN_URL, data=payload, headers=headers)) as response:
             if response.status in (401, 403):
                 raise CourierProviderAuthError(
                     "Autentificare GLS expirata. Reconecteaza contul."
@@ -477,6 +484,7 @@ def _nested_text(data: dict[str, Any], key: str, nested_key: str) -> str | None:
     return _as_text(nested.get(nested_key))
 
 
+@timed_sync("gls.normalize")
 def _deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Elimina duplicatele GLS pastrand primul item gasit."""
 
