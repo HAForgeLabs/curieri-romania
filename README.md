@@ -63,7 +63,22 @@ Statusuri normalizate folosite:
 
 ---
 
-## Instalare prin HACS
+## Instalare
+
+### Instalare prin Marketplace (Home Assistant 2026.11+)
+
+[![Deschide Curieri Romania în Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=HAForgeLabs&repository=curieri-romania&category=integration)
+
+1. Deschide Home Assistant și accesează **Settings → Marketplace**.
+2. Selectează **Add from link** și introdu `https://github.com/HAForgeLabs/curieri-romania`.
+3. Conectează GitHub dacă ți se solicită. Confirmă adăugarea (categoria Integration, dacă este necesar).
+4. Deschide pagina integrării și selectează **Install**. Urmează instrucțiunile afișate.
+5. Dacă Home Assistant solicită o repornire, repornește-l. Mergi la **Settings → Devices & Services → Add Integration** și caută **Curieri Romania**.
+6. Adaugă mai întâi intrarea de administrare, apoi curierii doriți.
+
+Instalările HACS existente sunt preluate automat de Marketplace când actualizezi Home Assistant la 2026.11 sau ulterior; nu trebuie reinstalate.
+
+### Instalare prin HACS (Home Assistant 2026.10 și anterior)
 
 Curieri Romania poate fi instalata prin **HACS** ca repository custom.
 
