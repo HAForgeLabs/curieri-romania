@@ -104,14 +104,14 @@
       },
       "cargus_auth_method": {
         "title": "Autentificare Cargus",
-        "description": "Alege metoda de autentificare Cargus. Recomandat: email si parola. Parola este folosita doar pentru obtinerea refresh tokenului si nu este salvata. Helperul/bookmarkletul ramane disponibil ca metoda avansata.",
+        "description": "Alege metoda de autentificare Cargus. Recomandat: email si parola. Parola este stocata local in configuratia Home Assistant pentru reautentificare automata. Helperul/bookmarkletul ramane disponibil ca metoda avansata.",
         "data": {
           "cargus_auth_method": "Metoda autentificare Cargus"
         }
       },
       "cargus_login": {
         "title": "Autentificare Cargus",
-        "description": "Introdu telefonul, emailul si parola contului Cargus. Telefonul trebuie sa fie cel din contul MyCargus, de obicei in format +40... Integrarea obtine automat refresh tokenul prin Azure B2C. Parola nu este salvata dupa configurare.",
+        "description": "Introdu telefonul, emailul si parola contului Cargus. Telefonul trebuie sa fie cel din contul MyCargus, de obicei in format +40... Integrarea obtine automat refresh tokenul prin Azure B2C. Parola este stocata local in configuratia Home Assistant pentru reautentificare automata.",
         "data": {
           "cargus_phone": "Telefon cont Cargus",
           "cargus_email": "Email Cargus",
