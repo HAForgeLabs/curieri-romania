@@ -178,7 +178,6 @@ class FanCourierProvider(CourierProvider):
             {
                 "login_status": "success",
                 "user_type": data.get("type"),
-                "validated_phone": data.get("validatedPhone"),
                 "is_test_account": data.get("isTestAccount"),
                 "expires_at_present": bool(data.get("expiresAt")),
                 "branch_count": branch_count,
