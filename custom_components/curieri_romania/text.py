@@ -12,15 +12,23 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import (
     ADMIN_ENTRY_TITLE,
     CONF_ENTRY_TYPE,
-    CONF_LICENSE_KEY,
     DOMAIN,
     ENTRY_TYPE_ADMIN,
     VERSION,
 )
-from .license import async_obtine_licenta_globala
 
 
 LICENSE_TEXT_UNIQUE_SUFFIX = "license_v2_key_text"
+
+# Secret input lives in RAM only; never in a Home Assistant state.
+def _pending_keys(hass: HomeAssistant) -> dict[str, str]:
+    return hass.data.setdefault(DOMAIN, {}).setdefault("_pending_license_keys", {})
+
+
+def pop_pending_license_key(hass: HomeAssistant, entry_id: str) -> str:
+    """Consume the private draft once, without copying it to an entity state."""
+    return _pending_keys(hass).pop(entry_id, "")
+
 
 
 def _admin_device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -55,7 +63,7 @@ class CurieriRomaniaLicenseKeyText(TextEntity):
     _attr_name = "Cod licenta noua"
     _attr_icon = "mdi:key-variant"
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_mode = "text"
+    _attr_mode = "password"
     _attr_native_min = 0
     _attr_native_max = 128
 
@@ -66,23 +74,18 @@ class CurieriRomaniaLicenseKeyText(TextEntity):
         self._attr_unique_id = f"{entry.entry_id}_{LICENSE_TEXT_UNIQUE_SUFFIX}"
         self._attr_suggested_object_id = f"{DOMAIN}_cod_licenta_noua"
         self._attr_device_info = _admin_device_info(entry)
-        self._value: str | None = None
+        self._attr_native_value = ""
 
-    async def async_added_to_hass(self) -> None:
-        """Citeste valoarea salvata local cand entitatea este adaugata."""
-
-        storage = await async_obtine_licenta_globala(self.hass)
-        key = str((storage if isinstance(storage, dict) else {}).get(CONF_LICENSE_KEY, "") or "").strip()
-        self._value = key or "TRIAL"
-
-    @property
-    def native_value(self) -> str | None:
-        """Returneaza cheia curenta nemascata pentru editare locala."""
-
-        return self._value
+    async def async_will_remove_from_hass(self) -> None:
+        """Sterge draftul privat cand intrarea este descarcata."""
+        pop_pending_license_key(self.hass, self._entry.entry_id)
+        await super().async_will_remove_from_hass()
 
     async def async_set_value(self, value: str) -> None:
-        """Actualizeaza valoarea introdusa in UI, fara validare automata."""
-
-        self._value = str(value or "").strip()[: self._attr_native_max]
+        """Retine codul numai in memorie, fara publicare in state machine."""
+        key = str(value or "").strip()[:self._attr_native_max]
+        if key:
+            _pending_keys(self.hass)[self._entry.entry_id] = key
+        else:
+            pop_pending_license_key(self.hass, self._entry.entry_id)
         self.async_write_ha_state()

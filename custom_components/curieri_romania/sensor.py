@@ -236,8 +236,13 @@ class CurieriRomaniaLicenseSensor(SensorEntity):
         info = storage.get(DATE_VERIFICARE_LICENTA)
         info = info if isinstance(info, dict) else {}
 
+        key = str(storage.get("cheie_licenta", "") or "").strip()
+        def safe_value(value: Any) -> str:
+            result = str(value).strip() if value not in (None, "") else "-"
+            return result.replace(key, "[redacted]") if key and key.upper() != "TRIAL" else result
+
         if self._key == "utilizator":
-            self._attr_native_value = str(storage.get("utilizator", "") or "").strip() or "-"
+            self._attr_native_value = safe_value(storage.get("utilizator"))
             return
 
         if self._key == "masked_key":
@@ -246,11 +251,11 @@ class CurieriRomaniaLicenseSensor(SensorEntity):
 
         if self._key == "message":
             value = info.get("message")
-            self._attr_native_value = str(value).strip() if value not in (None, "") else "-"
+            self._attr_native_value = safe_value(value)
             return
 
         value = info.get(self._key)
-        self._attr_native_value = str(value).strip() if value not in (None, "") else "-"
+        self._attr_native_value = safe_value(value)
 
 
 class CurieriRomaniaNotificationSettingSensor(SensorEntity):
@@ -522,8 +527,6 @@ class CurieriRomaniaParcelSensor(CoordinatorEntity[CurieriRomaniaCoordinator], S
             "recipient": parcel.recipient,
             "current_location": parcel.current_location,
             "locker_name": parcel.locker_name,
-            "locker_pin": parcel.locker_pin,
-            "courier_phone": parcel.courier_phone,
             "delivery_time_window": parcel.delivery_time_window,
             "delivery_point_address": parcel.delivery_point_address,
             "delivery_type": parcel.raw.get("delivery_type") if isinstance(parcel.raw, dict) else None,

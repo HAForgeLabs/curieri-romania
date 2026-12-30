@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import secrets
+import time
 from pathlib import Path
 
 import voluptuous as vol
@@ -40,7 +42,6 @@ from .coordinator import CurieriRomaniaCoordinator
 _LOGGER = logging.getLogger(__name__)
 _PANEL_REGISTERED = False
 _EXTERNAL_DONE_VIEW_REGISTERED = False
-_TOKEN_RESULT_VIEW_REGISTERED = False
 _PANEL_URL_PATH = "curieri_romania"
 # Fiecare versiune are URL si custom element distincte. Un frontend deja
 # deschis nu poate reutiliza modulul sau constructorul unei versiuni anterioare.
@@ -56,63 +57,6 @@ _ASSET_STATIC_PATHS = {
 }
 
 
-class CurieriRomaniaTokenResultView(HomeAssistantView):
-    """Primeste tokenul extras de bookmarklet si continua flow-ul."""
-
-    url = "/api/curieri_romania/token_result"
-    name = "api:curieri_romania:token_result"
-    requires_auth = False
-
-    async def post(self, request: web.Request) -> web.Response:
-        """Salveaza tokenul trimis de bookmarklet prin formular POST."""
-
-        hass: HomeAssistant = request.app["hass"]
-        try:
-            data = await request.post()
-        except Exception:
-            data = {}
-
-        flow_id = str(data.get("flow_id", "")).strip()
-        courier = str(data.get("courier", "")).strip()
-        token = str(data.get("refresh_token", "")).strip()
-
-        if not flow_id or not token:
-            return web.Response(
-                text=(
-                    "<h1>Curieri Romania</h1>"
-                    "<p>Tokenul nu a putut fi preluat. Revino in pagina curierului si ruleaza din nou helperul.</p>"
-                ),
-                content_type="text/html",
-                status=400,
-            )
-
-        pending = hass.data.setdefault(DOMAIN, {}).setdefault("pending_helper_tokens", {})
-        pending[flow_id] = {"courier": courier, "refresh_token": token}
-
-        try:
-            await hass.config_entries.flow.async_configure(flow_id, {"external_done": True})
-        except Exception as err:  # pragma: no cover - protectie runtime HA
-            _LOGGER.warning("Tokenul Curieri Romania a fost salvat, dar flow-ul nu a putut continua: %s", err)
-            return web.Response(
-                text=(
-                    "<h1>Curieri Romania</h1>"
-                    "<p>Tokenul a fost preluat, dar configurarea nu a putut continua automat. "
-                    "Inchide aceasta fereastra si revino in Home Assistant.</p>"
-                ),
-                content_type="text/html",
-                status=200,
-            )
-
-        return web.Response(
-            text=(
-                "<h1>Curieri Romania</h1>"
-                "<p>Tokenul a fost preluat. Revino in Home Assistant; configurarea va continua automat.</p>"
-                "<script>setTimeout(function(){ window.close(); }, 900);</script>"
-            ),
-            content_type="text/html",
-        )
-
-
 class CurieriRomaniaExternalStepDoneView(HomeAssistantView):
     """Marcheaza pasul extern din config flow ca finalizat."""
 
@@ -125,12 +69,16 @@ class CurieriRomaniaExternalStepDoneView(HomeAssistantView):
 
         hass: HomeAssistant = request.app["hass"]
         flow_id = request.query.get("flow_id", "").strip()
-        if not flow_id:
-            return web.Response(
-                text="<h1>Curieri Romania</h1><p>Lipseste flow_id.</p>",
-                content_type="text/html",
-                status=400,
-            )
+        nonce = request.query.get("nonce", "")
+        pending = hass.data.get(DOMAIN, {}).get("_external_step_nonces", {})
+        item = pending.get(flow_id)
+        if (
+            not item or item[1] <= time.monotonic()
+            or not nonce.isascii() or not secrets.compare_digest(nonce, item[0])
+        ):
+            return web.Response(text="Invalid or expired Curieri Romania setup link.", status=403)
+        # One-time capability scoped to this integration's pending helper flow.
+        pending.pop(flow_id, None)
 
         try:
             result = await hass.config_entries.flow.async_configure(flow_id, {"external_done": True})
@@ -144,7 +92,7 @@ class CurieriRomaniaExternalStepDoneView(HomeAssistantView):
 
         result_type = str(result.get("type", ""))
         if result_type not in {"external_done", "external_step_done", "form"}:
-            _LOGGER.debug("Pas extern Curieri Romania finalizat cu rezultat neasteptat: %s", result)
+            _LOGGER.debug("Pas extern Curieri Romania finalizat cu tip neasteptat: %s", result_type)
 
         return web.Response(
             text=(
@@ -179,8 +127,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_register_license_services(hass, entry)
     _async_register_notification_services(hass)
     dispatcher_send(hass, SIGNAL_NOTIFICATION_SETTINGS_UPDATED)
-    task = hass.async_create_task(_async_revalidate_license_non_blocking(hass, entry))
-    entry.async_on_unload(task.cancel)
+    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_ADMIN:
+        task = hass.async_create_task(_async_revalidate_license_non_blocking(hass, entry))
+        entry.async_on_unload(task.cancel)
     if coordinator is not None and coordinator.defer_initial_refresh:
         # Task legat de ciclul de viata al contului, dar neinclus in bootstrap.
         entry.async_create_background_task(
@@ -212,7 +161,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_register_dashboard_panel(hass: HomeAssistant) -> None:
     """Inregistreaza panelul dedicat Curieri Romania, o singura data."""
 
-    global _PANEL_REGISTERED, _EXTERNAL_DONE_VIEW_REGISTERED, _TOKEN_RESULT_VIEW_REGISTERED
+    global _PANEL_REGISTERED, _EXTERNAL_DONE_VIEW_REGISTERED
 
     domain_data = hass.data.setdefault(DOMAIN, {})
     panel_lock = domain_data.get("_panel_setup_lock")
@@ -223,10 +172,6 @@ async def _async_register_dashboard_panel(hass: HomeAssistant) -> None:
     # Config entry-urile pot fi initializate in paralel. Fara lock, fiecare
     # intrare poate incerca sa inregistreze aceleasi resurse si acelasi panel.
     async with panel_lock:
-        if not _TOKEN_RESULT_VIEW_REGISTERED:
-            hass.http.register_view(CurieriRomaniaTokenResultView())
-            _TOKEN_RESULT_VIEW_REGISTERED = True
-
         if not _EXTERNAL_DONE_VIEW_REGISTERED:
             hass.http.register_view(CurieriRomaniaExternalStepDoneView())
             _EXTERNAL_DONE_VIEW_REGISTERED = True
@@ -317,13 +262,16 @@ def _async_register_license_services(hass: HomeAssistant, entry: ConfigEntry) ->
             async_obtine_context_licenta,
             async_salveaza_licenta_globala,
             async_valideaza_licenta,
+            license_activation_available,
         )
 
         username, license_key, _storage = await async_obtine_context_licenta(hass, intrare=entry)
-        license_key = str(license_key or "").strip() or "TRIAL"
+        if not license_activation_available(_storage, license_key):
+            raise HomeAssistantError("Activeaza o licenta sau porneste explicit perioada TRIAL.")
         result = await async_valideaza_licenta(hass, license_key, username)
-        await async_salveaza_licenta_globala(hass, license_key, username, result)
-        dispatcher_send(hass, SIGNAL_LICENSE_UPDATED)
+        if not result.connection_error:
+            await async_salveaza_licenta_globala(hass, license_key, username, result)
+            dispatcher_send(hass, SIGNAL_LICENSE_UPDATED)
 
         if not result.valid and result.connection_error:
             raise HomeAssistantError(result.message or "Serverul de licentiere nu a putut fi contactat.")
@@ -429,10 +377,12 @@ async def _async_revalidate_license_non_blocking(hass: HomeAssistant, entry: Con
             async_obtine_context_licenta,
             async_salveaza_licenta_globala,
             async_valideaza_licenta,
+            license_activation_available,
         )
 
         username, license_key, _storage = await async_obtine_context_licenta(hass, intrare=entry)
-        license_key = str(license_key or "").strip() or "TRIAL"
+        if not license_activation_available(_storage, license_key):
+            return
         result = await async_valideaza_licenta(hass, license_key, username)
 
         if result.connection_error:

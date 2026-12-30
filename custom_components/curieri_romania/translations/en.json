@@ -104,14 +104,14 @@
       },
       "cargus_auth_method": {
         "title": "Cargus authentication",
-        "description": "Choose the Cargus authentication method. Recommended: email and password. The password is only used to obtain the refresh token and is not saved. The helper/bookmarklet remains available as an advanced method.",
+        "description": "Choose the Cargus authentication method. Recommended: email and password. The password is stored locally in the Home Assistant configuration for automatic reauthentication. The helper/bookmarklet remains available as an advanced method.",
         "data": {
           "cargus_auth_method": "Cargus authentication method"
         }
       },
       "cargus_login": {
         "title": "Cargus authentication",
-        "description": "Enter the phone, email and password for the Cargus account. The phone must match the MyCargus account, usually in +40... format. The integration obtains the refresh token automatically through Azure B2C. The password is not saved after setup.",
+        "description": "Enter the phone, email and password for the Cargus account. The phone must match the MyCargus account, usually in +40... format. The integration obtains the refresh token automatically through Azure B2C. The password is stored locally in the Home Assistant configuration for automatic reauthentication.",
         "data": {
           "cargus_phone": "Cargus account phone",
           "cargus_email": "Cargus email",

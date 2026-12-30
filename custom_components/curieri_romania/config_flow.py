@@ -138,7 +138,6 @@ GLS_DALVIK_UA = "Dalvik/2.1.0 (Linux; U; Android 9; SM-S9260 Build/PQ3A.190705.0
 
 SAMEDAY_HELPER_URL = "/curieri_romania_tools/sameday_refresh_token_helper.html"
 CARGUS_HELPER_URL = "/curieri_romania_tools/cargus_refresh_token_helper.html"
-EXTERNAL_STEP_DONE_URL = "/api/curieri_romania/external_step_done"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -158,8 +157,6 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._sameday_state: str | None = None
         self._sameday_authorization_url: str | None = None
         self._cargus_phone: str | None = None
-        self._default_sameday_refresh_token: str | None = None
-        self._default_cargus_refresh_token: str | None = None
         self._gls_code_verifier: str | None = None
         self._gls_state: str | None = None
         self._gls_nonce: str | None = None
@@ -447,10 +444,6 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Deschide helperul Cargus prin pas extern Home Assistant."""
 
         if user_input is not None:
-            token = self._pop_pending_helper_token(COURIER_CARGUS)
-            if token:
-                self._default_cargus_refresh_token = token
-                return await self._async_create_cargus_from_refresh_token(token)
             return self.async_external_step_done(next_step_id="cargus_credentials")
 
         return self.async_external_step(
@@ -463,7 +456,7 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         errors: dict[str, str] = {}
         default_phone = self._cargus_phone or ""
-        default_token = self._default_cargus_refresh_token or ""
+        default_token = ""
 
         if user_input is not None:
             phone = _normalize_phone(str(user_input.get(CONF_CARGUS_PHONE, "")).strip())
@@ -711,12 +704,6 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Deschide helperul Sameday prin pas extern Home Assistant."""
 
         if user_input is not None:
-            token = self._pop_pending_helper_token(COURIER_SAMEDAY)
-            if token:
-                self._default_sameday_refresh_token = token
-                result = await self._async_try_create_sameday_entry(token)
-                if result is not None:
-                    return result
             return self.async_external_step_done(next_step_id="sameday_refresh_token")
 
         return self.async_external_step(
@@ -751,7 +738,7 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     }
                     return await self._async_create_or_update_sameday_entry(data)
 
-        default_token = self._default_sameday_refresh_token or ""
+        default_token = ""
         schema = vol.Schema(
             {
                 vol.Required(CONF_SAMEDAY_REFRESH_TOKEN, default=default_token): selector.TextSelector(
@@ -821,7 +808,14 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _build_helper_url(self, helper_path: str, courier: str | None = None) -> str:
         """Construieste URL-ul complet pentru helperul local din pasul extern."""
 
-        params = {"flow_id": self.flow_id}
+        pending = self.hass.data.setdefault(DOMAIN, {}).setdefault("_external_step_nonces", {})
+        now = time.monotonic()
+        for flow_id, item in list(pending.items()):
+            if item[1] <= now:
+                pending.pop(flow_id, None)
+        nonce = secrets.token_urlsafe(32)
+        pending[self.flow_id] = (nonce, now + 1800)
+        params = {"flow_id": self.flow_id, "nonce": nonce}
         if courier:
             params["courier"] = courier
         query = urlencode(params)
@@ -832,35 +826,6 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # Fallback pentru instalari fara URL intern/extern configurat.
             return path
         return f"{base_url.rstrip('/')}{path}"
-
-    def _pop_pending_helper_token(self, expected_courier: str) -> str | None:
-        """Ia tokenul trimis de bookmarklet pentru flow-ul curent."""
-
-        pending = self.hass.data.setdefault(DOMAIN, {}).setdefault("pending_helper_tokens", {})
-        item = pending.pop(self.flow_id, None)
-        if not isinstance(item, dict):
-            return None
-        courier = str(item.get("courier") or "")
-        token = str(item.get("refresh_token") or "").strip()
-        if courier and courier != expected_courier:
-            return None
-        return token or None
-
-    async def _async_try_create_sameday_entry(self, refresh_token: str) -> FlowResult | None:
-        """Valideaza refresh tokenul Sameday si creeaza intrarea daca este valid."""
-
-        try:
-            token_data = await self._async_validate_sameday_refresh_token(refresh_token)
-        except Exception:
-            return None
-        data = {
-            CONF_ENTRY_TYPE: ENTRY_TYPE_COURIER,
-            CONF_COURIER: COURIER_SAMEDAY,
-            CONF_INSTANCE_NAME: self._entry_title,
-            CONF_ENABLED_COURIERS: [COURIER_SAMEDAY],
-            **token_data,
-        }
-        return await self._async_create_or_update_sameday_entry(data)
 
     async def _async_create_or_update_sameday_entry(
         self, data: dict[str, Any], account_hint: str | None = None
@@ -983,18 +948,6 @@ class CurieriRomaniaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             suffix += 1
         data[CONF_INSTANCE_NAME] = self._entry_title
         return self.async_create_entry(title=self._entry_title, data=data)
-
-    async def _async_create_cargus_from_refresh_token(self, refresh_token: str) -> FlowResult:
-        """Creeaza Cargus automat daca avem telefon si token din helper."""
-
-        phone = _normalize_phone(self._cargus_phone or "")
-        if phone:
-            result = await self._async_try_create_cargus_entry(phone, refresh_token)
-            if result is not None:
-                return result
-        self._default_cargus_refresh_token = refresh_token
-        return self.async_external_step_done(next_step_id="cargus_credentials")
-
 
     def _admin_entry_exists(self) -> bool:
         """Verifica daca intrarea de administrare exista deja."""
@@ -1955,6 +1908,8 @@ def _sync_login_cargus_with_password(email_value: str, password: str) -> dict[st
         if status_value and status_value not in ("200", "success", "ok"):
             detail = str(post_payload.get("message") or post_payload.get("error") or status_value)
             _cargus_log_diag("selfasserted_payload", detail=_mask_cargus_value(detail, keep=24))
+            if status_value in ("429", "500", "502", "503", "504"):
+                raise ValueError("cannot_connect_cargus")
             raise ValueError("invalid_auth_cargus")
 
     confirmed_url = (

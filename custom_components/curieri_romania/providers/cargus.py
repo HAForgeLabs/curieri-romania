@@ -60,7 +60,7 @@ CARGUS_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari"
 )
 CARGUS_TOKEN_REFRESH_MARGIN = 300
-CARGUS_REFRESH_TOKEN_MARGIN = 900
+CARGUS_REFRESH_TOKEN_MARGIN = 250
 CARGUS_REFRESH_TOKEN_FALLBACK_LIFETIME = 480
 CARGUS_PARCEL_CACHE_SECONDS = 1800
 CARGUS_REQUEST_TIMEOUT = 10
@@ -91,6 +91,7 @@ class CargusProvider(CourierProvider):
         self._cache_loaded = False
         self._has_live_snapshot = False
         self._retry_at = 0.0
+        self._auth_retry_at = 0.0
         self._failure_count = 0
         self._detail_retry_at: dict[str, float] = {}
         self._partial_display: list[Parcel] | None = None
@@ -133,13 +134,21 @@ class CargusProvider(CourierProvider):
         await self.async_load_cached_parcels()
         self.notifications_ready = False
         phone = _normalize_phone(str(self.entry.data.get(CONF_CARGUS_PHONE, "")).strip())
+        # Nu repetam login-ul/refresh-ul in perioada de backoff pentru autentificare.
+        if time.monotonic() < self._auth_retry_at:
+            self.debug_info["parcel_source"] = "auth_backoff_cache"
+            self.debug_info["retry_in_seconds"] = round(self._auth_retry_at - time.monotonic())
+            return list(self._partial_display or self._cached_parcels or [])
         # Mentenanta autentificarii ramane la intervalul existent de 4 minute.
         try:
             token = await self._async_get_access_token()
         except CourierProviderAuthError:
             raise
         except CourierProviderError:
-            return self._failed_update("Cargus nu poate improspata autentificarea momentan.")
+            cached = self._failed_update("Cargus nu poate improspata autentificarea momentan.")
+            self._auth_retry_at = self._retry_at
+            return cached
+        self._auth_retry_at = 0.0
         if not phone or not token:
             raise CourierProviderError("Cargus nu este configurat complet.")
 
@@ -266,10 +275,11 @@ class CargusProvider(CourierProvider):
                 not refresh_expires_at
                 or refresh_expires_at > now + CARGUS_REFRESH_TOKEN_MARGIN
             )
-            if refresh_expires_at and refresh_expires_at <= now + CARGUS_REFRESH_TOKEN_MARGIN:
+            if refresh_expires_at and refresh_expires_at <= now:
                 full_login_token = await self._async_full_login(reason="grant_absolute_expiry")
                 if full_login_token:
                     return full_login_token
+                # Expirarea poate fi estimata; un cont manual mai poate incerca refresh.
 
             if (
                 not force_refresh
@@ -283,6 +293,8 @@ class CargusProvider(CourierProvider):
             if not refresh_token:
                 # Compatibilitate cu intrarile vechi bazate pe access token manual.
                 self.debug_info["token_source"] = "manual_access_token"
+                if not cached_token or force_refresh or (expires_at and expires_at <= now):
+                    raise CourierProviderAuthError("Autentificare Cargus expirata. Reconecteaza contul.")
                 return cached_token
 
             if force_refresh:
@@ -296,12 +308,14 @@ class CargusProvider(CourierProvider):
                 payload = await _async_refresh_cargus_token(self._session, refresh_token)
             except CargusTokenRefreshError as err:
                 self.debug_info.update(err.safe_debug)
+                if (err.safe_debug.get("refresh_http_status") not in (400, 401, 403)
+                    or err.safe_debug.get("refresh_error") in {"server_error", "temporarily_unavailable"}):
+                    raise CourierProviderError("Cargus nu poate improspata autentificarea momentan.") from err
                 self.debug_info["refresh_success"] = False
                 _LOGGER.warning(
-                    "Cargus refresh esuat: status=%s error=%s description=%s",
+                    "Cargus refresh esuat: status=%s error=%s",
                     err.safe_debug.get("refresh_http_status"),
                     err.safe_debug.get("refresh_error"),
-                    err.safe_debug.get("refresh_error_description"),
                 )
                 full_login_token = await self._async_full_login(reason="refresh_failed")
                 if full_login_token:
@@ -388,11 +402,15 @@ class CargusProvider(CourierProvider):
                 "Reautentificarea completa Cargus a esuat: reason=%s error_type=%s",
                 reason, type(err).__name__,
             )
-            return None
+            if isinstance(err, ValueError) and str(err) == "invalid_auth_cargus":
+                raise CourierProviderAuthError(
+                    "Datele de autentificare Cargus au fost respinse. Reconecteaza contul."
+                ) from err
+            raise CourierProviderError("Cargus nu poate efectua autentificarea momentan.") from err
         access_token = _normalize_access_token(str(token_data.get(CONF_CARGUS_ACCESS_TOKEN, "")))
         refresh_token = str(token_data.get(CONF_CARGUS_REFRESH_TOKEN, "")).strip()
         if not access_token or not refresh_token:
-            return None
+            raise CourierProviderError("Cargus nu a returnat tokenurile de autentificare.")
         new_data = dict(self.entry.data)
         new_data.update(token_data)
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
@@ -564,7 +582,19 @@ class CargusProvider(CourierProvider):
                 request_token = latest_token
                 self.debug_info["unauthorized_recovery"] = "reused_rotated_token"
             else:
-                request_token = await self._async_get_access_token(force_refresh=True)
+                if time.monotonic() < self._auth_retry_at:
+                    raise CourierProviderError("Cargus: autentificarea este temporar in backoff.")
+                try:
+                    request_token = await self._async_get_access_token(force_refresh=True)
+                except CourierProviderAuthError:
+                    raise
+                except CourierProviderError:
+                    # Un refresh fortat poate fi declansat si din lista/detalii.
+                    # Nu-l repetam pentru fiecare AWB cand reteaua este indisponibila.
+                    self._auth_retry_at = time.monotonic() + min(
+                        1800, 60 * 2 ** min(5, self._failure_count)
+                    )
+                    raise
                 self.debug_info["unauthorized_recovery"] = "forced_refresh"
 
         raise CourierProviderError("Cargus nu poate fi interogat momentan.")
@@ -791,6 +821,13 @@ class CargusTokenRefreshError(Exception):
         self.safe_debug = safe_debug
 
 
+def _safe_refresh_error(payload: Any) -> str:
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, str) and error in {"invalid_grant", "invalid_client", "invalid_request", "unauthorized_client", "interaction_required", "server_error", "temporarily_unavailable"}:
+        return error
+    return "unknown"
+
+
 async def _async_refresh_cargus_token(session: Any, refresh_token: str) -> dict[str, Any]:
     """Schimba refresh tokenul Cargus si pastreaza doar diagnostic sigur."""
 
@@ -818,13 +855,7 @@ async def _async_refresh_cargus_token(session: Any, refresh_token: str) -> dict[
             if response.status >= 400:
                 safe_debug = {
                     "refresh_http_status": response.status,
-                    "refresh_error": _safe_debug_text(
-                        payload.get("error") if isinstance(payload, dict) else None
-                    ),
-                    "refresh_error_description": _safe_debug_text(
-                        payload.get("error_description") if isinstance(payload, dict) else None,
-                        max_length=240,
-                    ),
+                    "refresh_error": _safe_refresh_error(payload),
                     "refresh_response_keys": sorted(payload.keys())
                     if isinstance(payload, dict)
                     else [],

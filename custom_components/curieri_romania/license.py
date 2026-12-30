@@ -158,6 +158,14 @@ async def async_get_global_license(hass: HomeAssistant) -> dict[str, Any]:
 
     store = Store[dict[str, Any]](hass, STORAGE_VERSION_LICENSE, STORAGE_KEY_LICENSE)
     data = await store.async_load()
+    if isinstance(data, dict) and data.get(CONF_LICENSE_KEY):
+        return data
+    # Compatibilitate cu instalari mai vechi, care pastrau licenta in config entry.
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        legacy = {**entry.data, **entry.options}
+        key = str(legacy.get(CONF_LICENSE_KEY, "") or "").strip()
+        if license_activation_available(legacy, key):
+            return legacy
     return data if isinstance(data, dict) else {}
 
 
@@ -167,11 +175,31 @@ async def async_obtine_licenta_globala(hass: HomeAssistant) -> dict[str, Any]:
     return await async_get_global_license(hass)
 
 
+def license_activation_available(storage: dict[str, Any], key: str) -> bool:
+    """No implicit trial; preserve legacy activated paid licenses and trials."""
+    key = str(key or "").strip()
+    if not key:
+        return False
+    stored_key = str(storage.get(CONF_LICENSE_KEY, "") or "").strip()
+    if key.upper() != "TRIAL":
+        return bool(stored_key) and stored_key == key
+    if stored_key.upper() != "TRIAL":
+        return False
+    if storage.get("activation_requested") is True:
+        return True
+    # Before 1.0.18 there was no opt-in marker; retain established trials.
+    info = storage.get(DATE_VERIFICARE_LICENTA)
+    return isinstance(info, dict) and bool(info.get("checked_at")) and (
+        bool(info.get("valid")) or info.get("status") in {LICENSE_STATUS_TRIAL, LICENSE_STATUS_EXPIRED}
+    )
+
+
 async def async_save_global_license(
     hass: HomeAssistant,
     license_key: str,
     username: str,
     result: LicenseResult | None = None,
+    *, activated: bool = False,
 ) -> None:
     """Salveaza licenta globala si ultimul rezultat de verificare."""
 
@@ -179,8 +207,13 @@ async def async_save_global_license(
     # Pastram local doar utilizatorul intors explicit de server. Nu mai salvam
     # fallback-uri locale precum numele instantei Home Assistant.
     final_username = str((result.username if result and result.username else "") or "").strip()
+    previous = await async_get_global_license(hass)
+    key = str(license_key or "").strip()
+    if not key or not (activated or license_activation_available(previous, key)):
+        return
     payload: dict[str, Any] = {
-        CONF_LICENSE_KEY: str(license_key).strip() or "TRIAL",
+        "activation_requested": True,
+        CONF_LICENSE_KEY: key,
         CONF_LICENSE_USER: final_username,
     }
 
@@ -195,10 +228,11 @@ async def async_salveaza_licenta_globala(
     cheie_licenta: str,
     utilizator: str,
     rezultat: LicenseResult | None = None,
+    *, activated: bool = False,
 ) -> None:
     """Alias in romana pentru salvarea licentei globale."""
 
-    await async_save_global_license(hass, cheie_licenta, utilizator, rezultat)
+    await async_save_global_license(hass, cheie_licenta, utilizator, rezultat, activated=activated)
 
 
 def _default_license_username(hass: HomeAssistant) -> str:
@@ -233,7 +267,7 @@ async def async_get_license_context(
     final_key = (
         str(license_key).strip()
         if license_key is not None
-        else (storage_key or entry_key or "TRIAL")
+        else (storage_key or entry_key)
     )
     return final_username, final_key, storage
 
@@ -269,18 +303,35 @@ def _date_licenta_din_storage_sunt_pentru_contextul_curent(
     return _stored_license_matches_context(date_licenta_globala, cheie_licenta, utilizator)
 
 
+def _safe_license_message(message: Any, key: str) -> str | None:
+    if message is None:
+        return None
+    return str(message).replace(key, "[redacted]") if key else str(message)
+
+
 @timed("license.validate")
 async def async_validate_license(
     hass: HomeAssistant,
     license_key: str,
     username: str,
+    *, explicit_activation: bool = False,
 ) -> LicenseResult:
-    """Valideaza licenta la serverul de licentiere."""
+    """Valideaza licenta doar dupa opt-in explicit sau activare existenta."""
+
+    license_key = str(license_key or "").strip()
+    if not license_key or (
+        not explicit_activation
+        and not license_activation_available(await async_get_global_license(hass), license_key)
+    ):
+        return LicenseResult(
+            valid=False, status=LICENSE_STATUS_UNKNOWN,
+            message="Activeaza o licenta sau porneste explicit perioada TRIAL.",
+        )
 
     session = async_get_clientsession(hass)
     installation_hash = await async_build_installation_hash(hass)
     payload = {
-        "license_key": str(license_key or "").strip() or "TRIAL",
+        "license_key": license_key,
         "product": DOMAIN,
         "version": VERSION,
         "installation_id_hash": installation_hash,
@@ -335,18 +386,18 @@ async def async_validate_license(
                 status=status,
                 plan=data.get("plan") or data.get("license_plan"),
                 expires_at=data.get("expires_at") or data.get("valid_until") or data.get("expires"),
-                message=data.get("message") or data.get("error"),
+                message=_safe_license_message(data.get("message") or data.get("error"), license_key),
                 checked_at=_now_utc_iso(),
                 connection_error=False,
                 username=str(data.get("username", "")).strip() or None,
             )
 
     except (ClientError, TimeoutError, ValueError) as err:
-        _LOGGER.warning("Curieri Romania: validarea licentei a esuat: %s", err)
+        _LOGGER.warning("Curieri Romania: validarea licentei a esuat (%s).", type(err).__name__)
         return LicenseResult(
             valid=False,
             status=LICENSE_STATUS_UNKNOWN,
-            message=str(err),
+            message="Serverul de licentiere nu poate fi contactat momentan.",
             checked_at=_now_utc_iso(),
             connection_error=True,
         )
@@ -356,10 +407,11 @@ async def async_valideaza_licenta(
     hass: HomeAssistant,
     cheie_licenta: str,
     utilizator: str,
+    *, explicit_activation: bool = False,
 ) -> LicenseResult:
     """Alias in romana pentru validarea licentei."""
 
-    return await async_validate_license(hass, cheie_licenta, utilizator)
+    return await async_validate_license(hass, cheie_licenta, utilizator, explicit_activation=explicit_activation)
 
 
 def extract_stored_license_result(entry: ConfigEntry | None = None, storage: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -4,7 +4,7 @@
 
 Integrarea detecteaza coletele disponibile in conturile configurate, afiseaza statusurile intr-un panel dedicat si poate trimite notificari cand apare un colet nou sau cand un colet isi schimba statusul.
 
-> Proiectul este in prima versiune publica stabila: **v1.0.0**.
+> Versiune stabila: **v1.0.18**.
 
 ---
 
@@ -27,7 +27,7 @@ Integrarea detecteaza coletele disponibile in conturile configurate, afiseaza st
 
 ---
 
-## Curieri suportati in v1.0.0
+## Curieri suportati
 
 | Curier | Status | Metoda recomandata de autentificare |
 |---|---:|---|
@@ -228,6 +228,55 @@ Daca ai deja licenta activa si integrarea iti este utila, poti sustine in contin
 ---
 
 ## Confidentialitate si date sensibile
+
+### Conexiune cu serverul extern de licentiere / Licensing server
+
+La instalare, integrarea nu contacteaza serverul de licentiere. Utilizatorul trebuie sa
+aplice explicit o cheie de licenta sau sa apese **Porneste TRIAL** in tabul Licenta.
+Dupa aceasta actiune, licenta salvata poate fi revalidata la pornirea integrarii si
+la cererea utilizatorului. Licentele si trialurile deja activate anterior sunt pastrate.
+Fara activare, primul curier configurat ramane disponibil.
+
+Destinatie: `https://license-api.marius-onitiu.workers.dev` (HTTPS POST, administrat de HAForge Labs).
+
+Continutul JSON transmis:
+
+| Camp | Continut |
+|---|---|
+| `license_key` | Cheia introdusa de utilizator sau valoarea `TRIAL` |
+| `product` | `curieri_romania` |
+| `version` | Versiunea integrarii |
+| `installation_id_hash` | SHA-256 stabil al identificatorului intern HA sau al unui UUID aleator generat si stocat local, cu domeniul integrarii si tipul sursei |
+| `fingerprint` | Acelasi hash, pentru compatibilitate |
+| `username` | Sir gol, pentru compatibilitate |
+
+Hash-ul este un identificator pseudonim folosit pentru recunoasterea instalarii si
+limitele de activare. Nu sunt transmise numele instantei HA, identificatorul brut,
+URL-ul Home Assistant, date despre colete, AWB-uri, adrese, telefoane, parole,
+tokenuri sau istoricul de livrare. Ca pentru orice conexiune HTTPS, serverul poate
+vedea adresa IP sursa a conexiunii.
+
+Cargus: parola contului este stocata local in configuratia Home Assistant pentru
+reautentificare automata. Protejati fisierele de configurare si backup-urile.
+PIN-urile locker, telefoanele curierilor si cheile de licenta complete nu mai sunt
+expuse prin starile sau atributele entitatilor. Istoricul Recorder deja existent nu
+este sters automat.
+
+**English:** No request to the licensing server is made on a fresh install until
+the user explicitly applies a license key or starts the trial. Existing activated
+licenses and previously established trials are retained and can be revalidated at
+startup or on demand. The HTTPS endpoint and all JSON fields are listed above:
+the license key (or `TRIAL`), product, integration version, stable SHA-256
+installation identifier hash (also sent as `fingerprint`), and an empty
+`username`. The hash is derived from the HA instance ID or a locally generated
+UUID with domain and source type; the raw ID is not sent. No parcel information,
+courier credentials, phone numbers, addresses, tokens or delivery history is
+sent to the licensing server. As with other HTTPS requests, the destination can
+see the source IP. Cargus passwords are stored locally in the HA config entry for
+automatic reauthentication. Locker PINs, courier phone numbers and full license
+keys are not published to entity states or attributes. Existing Recorder history
+is not automatically deleted.
+
 
 Datele de curierat pot contine informatii sensibile, inclusiv:
 

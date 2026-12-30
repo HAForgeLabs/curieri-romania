@@ -1,4 +1,4 @@
-const PANEL_VERSION = "1.0.17";
+const PANEL_VERSION = "1.0.18";
 const PANEL_ELEMENT_NAME = `curieri-romania-panel-${PANEL_VERSION.replaceAll(".", "-")}`;
 
 class CurieriRomaniaPanel extends HTMLElement {
@@ -254,8 +254,6 @@ class CurieriRomaniaPanel extends HTMLElement {
     const text = this._licenseEntity("text", "cod_licenta_noua");
     const apply = this._licenseEntity("button", "aplica_licenta");
     const refresh = this._licenseEntity("button", "actualizeaza_status_licenta");
-    const savedKey = text?.state && !["unknown", "unavailable"].includes(text.state) ? text.state : "";
-    if (!this._licenseDraft && savedKey) this._licenseDraft = savedKey;
     return {
       status: this._licenseValue("status_licenta"),
       plan: this._licenseValue("plan_licenta"),
@@ -658,10 +656,11 @@ class CurieriRomaniaPanel extends HTMLElement {
       this._licenseBusy = "apply";
       this._licenseMessage = "Se aplica licenta...";
       this._render();
-      const licenseKey = String(value || "TRIAL").trim() || "TRIAL";
+      const licenseKey = String(value || "").trim();
+      if (!licenseKey) throw new Error("Introdu codul de licenta sau alege Porneste TRIAL.");
       await this._hass.callService("text", "set_value", { value: licenseKey }, { entity_id: textEntityId });
       await this._hass.callService("button", "press", {}, { entity_id: applyEntityId });
-      this._licenseDraft = licenseKey;
+      this._licenseDraft = "";
       this._licenseMessage = "Licenta a fost trimisa pentru validare. Statusul se actualizeaza imediat ce Home Assistant reimprospateaza senzorii.";
       await this._refreshLicenseEntities(false);
     } catch (error) {
@@ -1039,7 +1038,7 @@ class CurieriRomaniaPanel extends HTMLElement {
     const textEntityId = this._entityId(license.textEntity);
     const applyEntityId = this._entityId(license.applyButton);
     const refreshEntityId = this._entityId(license.refreshButton);
-    const draft = this._licenseDraft || (license.textEntity?.state && !["unknown", "unavailable"].includes(license.textEntity.state) ? license.textEntity.state : "");
+    const draft = this._licenseDraft;
     const hasValidLicense = this._hasValidLicenseStatus(license.status);
     const normalizedPlan = this._normalize(license.plan || "");
     const isTrialLicense = hasValidLicense && /trial|test|demo/.test(normalizedPlan);
@@ -1080,17 +1079,18 @@ class CurieriRomaniaPanel extends HTMLElement {
         </section>
         <section class="cr-contact-note">
           <h3>Confidentialitate licentiere</h3>
-          <p>La verificarea licentei se trimit doar cheia de licenta, produsul, versiunea si un hash anonim al instalarii. Nu se trimit date despre colete, AWB-uri, adrese, telefoane, parole, tokenuri sau istoric de livrare.</p>
+          <p>Serverul este contactat numai dupa aplicarea unei licente sau pornirea explicita a perioadei TRIAL. La verificare se trimit cheia de licenta, produsul, versiunea si un hash al instalarii. Nu se trimit date despre colete, AWB-uri, adrese, telefoane, parole, tokenuri sau istoric de livrare.</p>
         </section>
         <section class="cr-form-card">
           <div class="cr-section-head"><div><span>Activare</span><h3>Introdu codul de licenta</h3></div></div>
           <form data-form="license">
             <label>
               <span>Cod licenta</span>
-              <input name="license_key" autocomplete="off" value="${this._escape(draft)}" placeholder="CRRO-XXXX-XXXX-XXXX" />
+              <input type="password" name="license_key" autocomplete="off" value="${this._escape(draft)}" placeholder="CRRO-XXXX-XXXX-XXXX" />
             </label>
             <button type="submit" ${this._licenseBusy === "apply" ? "disabled" : ""}>${this._licenseBusy === "apply" ? "Se aplica..." : "Aplica licenta"}</button>
           </form>
+          <button type="button" data-action="license-trial" ${this._licenseBusy || hasValidLicense ? "disabled" : ""}>Porneste TRIAL</button>
           <p class="cr-help">Entitate text: ${this._escape(textEntityId || "negasita")} · buton aplicare: ${this._escape(applyEntityId || "negasit")}</p>
           ${(!textEntityId || !applyEntityId) ? `<div class="cr-message is-warn">Entitatile de licentiere nu sunt disponibile inca. De obicei se rezolva dupa restart Home Assistant si golire cache browser.</div>` : ""}
           ${this._licenseMessage ? `<div class="cr-message">${this._escape(this._licenseMessage)}</div>` : ""}
@@ -1589,6 +1589,8 @@ class CurieriRomaniaPanel extends HTMLElement {
       const input = form.querySelector("input[name='license_key']");
       if (input) input.addEventListener("input", () => { this._licenseDraft = input.value; });
     }
+    const trial = this.shadowRoot.querySelector("[data-action='license-trial']");
+    if (trial) trial.addEventListener("click", () => this._applyLicense("TRIAL"));
     const refresh = this.shadowRoot.querySelector("[data-action='license-refresh']");
     if (refresh) refresh.addEventListener("click", () => this._refreshLicenseEntities(true));
     const backdrop = this.shadowRoot.querySelector(".drawer-backdrop");

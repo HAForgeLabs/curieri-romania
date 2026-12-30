@@ -8,7 +8,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import dispatcher_send
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -23,18 +22,11 @@ from .const import (
 )
 from .license import (
     async_obtine_context_licenta,
+    license_activation_available,
     async_salveaza_licenta_globala,
     async_valideaza_licenta,
 )
-from .text import LICENSE_TEXT_UNIQUE_SUFFIX
-
-
-def _license_text_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
-    """Gaseste entity_id pentru campul text al licentei."""
-
-    registry = er.async_get(hass)
-    unique_id = f"{entry.entry_id}_{LICENSE_TEXT_UNIQUE_SUFFIX}"
-    return registry.async_get_entity_id("text", DOMAIN, unique_id)
+from .text import pop_pending_license_key
 
 
 def _admin_device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -117,25 +109,17 @@ class CurieriRomaniaApplyLicenseButton(ButtonEntity):
     async def async_press(self) -> None:
         """Valideaza si aplica licenta introdusa."""
 
-        text_entity_id = _license_text_entity_id(self.hass, self._entry)
-        if not text_entity_id:
-            raise HomeAssistantError("Nu am gasit campul text pentru introducerea licentei.")
-
-        state = self.hass.states.get(text_entity_id)
-        license_key = str(state.state).strip() if state else ""
+        license_key = pop_pending_license_key(self.hass, self._entry.entry_id)
         if not license_key:
             raise HomeAssistantError("Introdu mai intai un cod de licenta sau TRIAL.")
 
         username, _current_key, _storage = await async_obtine_context_licenta(self.hass, intrare=self._entry)
-        result = await async_valideaza_licenta(self.hass, license_key, username)
-        await async_salveaza_licenta_globala(self.hass, license_key, username, result)
-
-        await self.hass.services.async_call(
-            "text",
-            "set_value",
-            {"entity_id": text_entity_id, "value": license_key},
-            blocking=True,
+        result = await async_valideaza_licenta(
+            self.hass, license_key, username, explicit_activation=True,
         )
+        # O incercare nereusita nu inlocuieste o licenta existenta valida.
+        if result.valid or not license_activation_available(_storage, _current_key):
+            await async_salveaza_licenta_globala(self.hass, license_key, username, result, activated=True)
 
         dispatcher_send(self.hass, SIGNAL_LICENSE_UPDATED)
 
@@ -183,10 +167,12 @@ class CurieriRomaniaRefreshLicenseStatusButton(ButtonEntity):
         """Revalideaza licenta salvata local."""
 
         username, license_key, _storage = await async_obtine_context_licenta(self.hass, intrare=self._entry)
-        license_key = str(license_key or "").strip() or "TRIAL"
+        if not license_activation_available(_storage, license_key):
+            raise HomeAssistantError("Activeaza o licenta sau porneste explicit perioada TRIAL.")
 
         result = await async_valideaza_licenta(self.hass, license_key, username)
-        await async_salveaza_licenta_globala(self.hass, license_key, username, result)
+        if not result.connection_error:
+            await async_salveaza_licenta_globala(self.hass, license_key, username, result)
         dispatcher_send(self.hass, SIGNAL_LICENSE_UPDATED)
 
         notification_id = "curieri_romania_actualizeaza_licenta"

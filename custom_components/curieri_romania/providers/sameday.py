@@ -347,15 +347,15 @@ class SamedayProvider(CourierProvider):
             self._debug_info["refresh_status"] = response.status
             if response.status >= 400:
                 self._debug_info["last_error"] = f"refresh_http_{response.status}"
-                raise CourierProviderAuthError("Autentificare Sameday expirata. Reconecteaza contul.")
+                if response.status in (400, 401, 403):
+                    raise CourierProviderAuthError("Autentificare Sameday expirata. Reconecteaza contul.")
+                raise CourierProviderError(f"Sameday: serverul de autentificare a returnat HTTP {response.status}.")
             token_response = await response.json(content_type=None)
 
         access_token = str(token_response.get("access_token") or "").strip()
         if not access_token:
             self._debug_info["last_error"] = "refresh_missing_access_token"
-            raise CourierProviderAuthError(
-                "Autentificare Sameday expirata. Reconecteaza contul."
-            )
+            raise CourierProviderError("Sameday nu a returnat un access token valid.")
 
         expires_in = int(token_response.get("expires_in", 3600))
         new_data = dict(self._entry.data)
