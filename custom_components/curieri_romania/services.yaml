@@ -25,8 +25,8 @@ reset_test_notification_history:
   description: Sterge doar istoricul folosit pentru notificarile simulate de test.
 
 update_notification_settings:
-  name: Actualizeaza setarile de notificari si afisare
-  description: Actualizeaza setarile Curieri Romania pentru notificari, afisare colete si limite de entitati.
+  name: Actualizeaza setarile de notificari
+  description: Actualizeaza setarile Curieri Romania pentru notificari.
   fields:
     notifications_enabled:
       name: Notificari active
@@ -96,28 +96,3 @@ update_notification_settings:
       description: Trimite notificare cand un colet este returnat sau blocat pe retur.
       selector:
         boolean:
-    parcel_visibility:
-      name: Afisare colete
-      description: Stabileste ce colete sunt expuse in entitati si in dashboard.
-      selector:
-        select:
-          options:
-            - active_problem
-            - recent_delivered
-            - all
-    delivered_retention_days:
-      name: Zile pastrare colete livrate
-      description: Numarul de zile pentru care se pastreaza coletele livrate cand este aleasa afisarea cu livrate recente.
-      selector:
-        number:
-          min: 1
-          max: 365
-          mode: box
-    max_parcels_per_courier:
-      name: Limita colete per curier
-      description: Numarul maxim de colete expuse per curier. Valoarea 0 inseamna fara limita.
-      selector:
-        number:
-          min: 0
-          max: 500
-          mode: box
